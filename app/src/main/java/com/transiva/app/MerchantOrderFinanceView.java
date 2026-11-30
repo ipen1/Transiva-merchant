@@ -1,7 +1,5 @@
 package com.transiva.app;
 
-import android.graphics.Color;
-import android.graphics.Typeface;
 import android.view.Gravity;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -55,19 +53,22 @@ final class MerchantOrderFinanceView {
             grossup = foodTotal - merchantNet;
         }
 
-        boolean dark=MerchantAppSettings.isDarkMode(a);
-        LinearLayout card=new LinearLayout(a);card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(a,10),0,dp(a,10),0);
-        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.setMargins(0,dp(a,8),0,dp(a,6));card.setLayoutParams(lp);
-        card.setBackground(a.round(Color.parseColor(dark?"#173E36":"#DCF7EA"),dp(a,12)));
-        LinearLayout summary=new LinearLayout(a);
-        summary.setGravity(Gravity.CENTER_VERTICAL);
-        summary.setMinimumHeight(dp(a,48));
-        summary.addView(row(a,"Pendapatan toko",money(merchantNet),true),
-                new LinearLayout.LayoutParams(0,-2,1));
-        TextView toggle=text(a,"▾",13,a.BLUE,true);
-        toggle.setPadding(dp(a,6),0,0,0);
-        summary.addView(toggle);
+        MerchantOrderCardUi ui = new MerchantOrderCardUi(a);
+        boolean dark = MerchantAppSettings.isDarkMode(a);
+        LinearLayout card = ui.column();
+        TextView title = ui.label("Pendapatan toko", 14, a.MUTED, true);
+        TextView amount = ui.label(money(merchantNet), 19, dark ? 0xfff7d58c : 0xff774c16, true);
+        TextView toggle = ui.label("⌄", 18, new MerchantPremiumUi(a).accent(), true);
+        toggle.setImportantForAccessibility(android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        LinearLayout value = new LinearLayout(a);
+        value.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        value.addView(amount, new LinearLayout.LayoutParams(0, -2, 1));
+        amount.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        toggle.setPadding(dp(a, 5), 0, 0, 0);
+        value.addView(toggle);
+        LinearLayout summary = ui.pair(title, value, 1.2f, 1f, 245);
+        summary.setMinimumHeight(dp(a, 48));
+        summary.setBackground(new MerchantPremiumUi(a).touch(null));
         card.addView(summary);
         LinearLayout details=new LinearLayout(a);details.setOrientation(LinearLayout.VERTICAL);details.setVisibility(android.view.View.GONE);
         details.addView(text(a,"Bersih untuk toko, tanpa biaya layanan dan ongkir.",11,a.MUTED,false));
@@ -81,7 +82,7 @@ final class MerchantOrderFinanceView {
         summary.setOnClickListener(v->{
             boolean show=details.getVisibility()!=android.view.View.VISIBLE;
             details.setVisibility(show?android.view.View.VISIBLE:android.view.View.GONE);
-            toggle.setText(show?"▴":"▾");
+            toggle.setText(show ? "⌃" : "⌄");
         });
         card.addView(details);
         parent.addView(card);
@@ -98,15 +99,6 @@ final class MerchantOrderFinanceView {
         // Give long currency amounts a bounded share so labels can wrap on small screens.
         r.addView(v,new LinearLayout.LayoutParams(stack?-1:0,-2,stack?0:1));
         return r;
-    }
-
-    private static TextView divider(MerchantBaseActivity a) {
-        TextView d = new TextView(a);
-        d.setBackgroundColor(Color.parseColor("#E4E7EC"));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, dp(a, 1));
-        lp.setMargins(0, dp(a, 7), 0, dp(a, 7));
-        d.setLayoutParams(lp);
-        return d;
     }
 
     private static TextView text(MerchantBaseActivity a, String s, int sp, int color, boolean bold) {

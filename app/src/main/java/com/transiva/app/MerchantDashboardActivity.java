@@ -87,8 +87,9 @@ public class MerchantDashboardActivity extends MerchantBaseActivity {
         LinearLayout root = column();
         setContentView(page(root));
 
-        LinearLayout header = row();
-        header.setGravity(Gravity.CENTER_VERTICAL);
+        MerchantOrderCardUi orderUi = new MerchantOrderCardUi(this);
+        LinearLayout shortcuts = row();
+        shortcuts.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
         LinearLayout identity = column();
         TextView brand = tv("TRANSIVA MERCHANT", 11, ui.accent(), true);
         brand.setLetterSpacing(.055f);
@@ -101,7 +102,6 @@ public class MerchantDashboardActivity extends MerchantBaseActivity {
         identity.addView(name);
         accessLabel = tv(isStaff() ? "Staf cabang" : "Pemilik", 11, MUTED, true);
         identity.addView(accessLabel);
-        header.addView(identity, new LinearLayout.LayoutParams(0, -2, 1));
         TextView cashier = tv("Kasir", 15, 0xFF0955B5, true);
         cashier.setGravity(Gravity.CENTER);
         cashier.setPadding(dp(10), 0, dp(10), 0);
@@ -116,18 +116,19 @@ public class MerchantDashboardActivity extends MerchantBaseActivity {
             else alert("Kasir Premium", "Hubungi Admin Transiva untuk mengaktifkan Premium.");
         });
         cashier.setFocusable(true);
-        LinearLayout.LayoutParams cashierParams = new LinearLayout.LayoutParams(-2, dp(48));
+        LinearLayout.LayoutParams cashierParams = new LinearLayout.LayoutParams(0, -2, 1);
+        cashier.setMinimumHeight(dp(48));
         cashierParams.setMarginEnd(dp(6));
-        header.addView(cashier, cashierParams);
+        shortcuts.addView(cashier, cashierParams);
         ImageButton more = ui.iconButton(R.drawable.ic_merchant_more, ui.accent(), "Lainnya");
         more.setBackground(ui.touch(stroke(Color.WHITE, ui.accent(), dp(12))));
         more.setOnClickListener(v -> open(MerchantMoreActivity.class));
-        header.addView(more, new LinearLayout.LayoutParams(dp(48), dp(48)));
-        root.addView(header);
+        shortcuts.addView(more, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        root.addView(orderUi.pair(identity, shortcuts, 1.4f, 1f, 315));
 
         incoming=column();
         incoming.setVisibility(View.GONE);
-        addBlock(root,incoming,8);
+        addBlock(root,incoming,12);
         addBlock(root, storeCard(), 10);
         addBlock(root, statistics(), 10);
         if (!isStaff()) addBlock(root, branchActions(), 10);
@@ -217,7 +218,7 @@ public class MerchantDashboardActivity extends MerchantBaseActivity {
         int primary = open || dark ? Color.WHITE : 0xFF233144;
         int secondary = open ? 0xFFEAF4FF : dark ? 0xFFD7E2EE : 0xFF3B485C;
         GradientDrawable background = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
-                open ? new int[]{0xFF07316B, 0xFF084AA8, 0xFF0763DC}
+                open ? new int[]{0xFF092D55, 0xFF0B3C6A}
                         : dark ? new int[]{0xFF243141, 0xFF303E50}
                         : new int[]{0xFFECF0F5, 0xFFDDE4ED});
         background.setCornerRadius(dp(13));
@@ -225,6 +226,10 @@ public class MerchantDashboardActivity extends MerchantBaseActivity {
         storeHero.setBackground(background);
         storeIllustration.setImageResource(open ? R.drawable.ic_merchant_store_open : R.drawable.ic_merchant_store_closed);
         statusText.setTextColor(primary);
+        GradientDrawable statusDot = open ? round(storePaused ? 0xffffbf70 : 0xff40d698, dp(7)) : null;
+        if (statusDot != null) statusDot.setBounds(0, 0, dp(9), dp(9));
+        statusText.setCompoundDrawablesRelative(statusDot, null, null, null);
+        statusText.setCompoundDrawablePadding(dp(6));
         storeSubtitle.setTextColor(primary);
         clusterText.setTextColor(secondary);
         clusterText.setCompoundDrawablesRelative(ui.iconDrawable(R.drawable.ic_merchant_pin, secondary, 14), null, null, null);

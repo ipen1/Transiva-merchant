@@ -1,7 +1,7 @@
 package com.transiva.app;
 
-import android.graphics.Color;
 import android.view.Gravity;
+import java.util.Locale;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
@@ -17,87 +17,107 @@ final class MerchantIncomingOrderCard {
     private MerchantIncomingOrderCard() {}
 
     static LinearLayout build(MerchantBaseActivity a,JSONObject order,boolean enabled,Decision decision,Runnable expiredRefresh) {
-        LinearLayout card=new LinearLayout(a);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(a.dp(12),a.dp(10),a.dp(12),a.dp(12));
-        card.setBackground(a.stroke(Color.WHITE,0xFFB6D8F9,a.dp(16)));
-        card.setElevation(a.dp(1));
-        String display=order.optString("order_id",order.optString("id"));
-        String id=order.optString("id",display);
-        LinearLayout outlet=a.row();
-        outlet.setGravity(Gravity.CENTER_VERTICAL);
-        outlet.addView(a.tv(order.optString("restaurant_name"),14,a.BLUE,true),new LinearLayout.LayoutParams(0,-2,1));
-        String suffix=display.length()>8?display.substring(display.length()-8):display;
-        TextView number=a.tv("#"+suffix,12,a.MUTED,true);
-        number.setContentDescription("Nomor pesanan "+display);
-        outlet.addView(number,new LinearLayout.LayoutParams(-2,-2));
-        card.addView(outlet);
-        card.addView(a.tv("Pesanan baru",21,a.NAVY,true));
-        MerchantCountdownView timer=addTimer(a,card,order);
-        String customer=order.optString("customer_name",order.optString("customer_username"));
-        if (!customer.isEmpty()) card.addView(a.tv("Untuk "+customer,14,a.TEXT,true));
-        JSONArray items=order.optJSONArray("items");
-        if (items==null || items.length()==0) {
-            card.addView(a.tv("Rincian menu belum tersedia. Buka Aktivitas untuk memeriksa pesanan.",14,a.TEXT,false));
-            enabled=false;
-        } else {
-            for (int i=0;i<items.length();i++) {
-                JSONObject item=items.optJSONObject(i);
-                if (item==null) continue;
-                String name=item.optString("name",item.optString("menu_name","Menu"));
-                int qty=Math.max(1,item.optInt("qty",item.optInt("quantity",1)));
-                addTinted(a,card,a.tv(qty+" × "+name,21,a.TEXT,true),0xFFE8ECFF,0xFF263B62);
-                JSONArray choices=item.optJSONArray("selected_options");
-                boolean shown=false;
-                if (choices!=null) for (int j=0;j<choices.length();j++) {
-                    JSONObject option=choices.optJSONObject(j);
-                    if (option==null || option.optString("name").isEmpty()) continue;
-                    String nameLabel=option.optString("type").contains("topping")?"Topping":option.optString("label","Pilihan");
-                    TextView choice=a.tv(nameLabel+" · "+option.optString("name"),17,
-                            MerchantAppSettings.isDarkMode(a)?0xFFFFD697:0xFF693900,true);
-                    addTinted(a,card,choice,0xFFFFEFCB,0xFF493321);
-                    shown=true;
-                }
-                String legacy=item.optString("variant",item.optString("variant_name",item.optString("option",item.optString("options"))));
-                if (!shown && !legacy.isEmpty()) {
-                    TextView choice=a.tv("Pilihan · "+legacy,17,
-                            MerchantAppSettings.isDarkMode(a)?0xFFFFD697:0xFF693900,true);
-                    addTinted(a,card,choice,0xFFFFEFCB,0xFF493321);
-                }
-                String itemNote=item.optString("note",item.optString("item_note"));
-                if (!itemNote.isEmpty()) card.addView(a.tv("Catatan menu · "+itemNote,15,a.TEXT,false));
-            }
-        }
-        String note=order.optString("customer_note");
-        if (!note.isEmpty()) card.addView(a.tv("Catatan pelanggan · "+note,15,a.TEXT,false));
-        MerchantOrderFinanceView.attach(a,card,order);
-        LinearLayout buttons=a.actionRow();
-        Button accept=a.btn("✓  Terima pesanan");
-        Button reject=rejectButton(a);
-        accept.setEnabled(enabled && !expired(order));
-        reject.setEnabled(enabled && !expired(order));
-        timer.onComplete(()->{
+        MerchantOrderCardUi ui = new MerchantOrderCardUi(a);
+        LinearLayout card = ui.card(false);
+        String display = a.s(order, "order_id", "id");
+        String id = a.s(order, "id", "order_numeric_id", "order_db_id", "order_id");
+        String suffix = display.length() > 8 ? display.substring(display.length() - 8) : display;
+        ui.header(card, "Pesanan baru", a.s(order, "restaurant_name"),
+                a.s(order, "customer_name", "customer_username"), suffix, display, true);
+        boolean hasItems = addItems(a, card, order, false);
+        addCustomerNote(a, card, a.s(order, "customer_note"));
+        ui.divider(card, 6);
+        MerchantOrderFinanceView.attach(a, card, order);
+        ui.divider(card, 6);
+        MerchantCountdownView timer = addTimer(a, card, order);
+        boolean canRespond = enabled && hasItems && !expired(order);
+        Button accept = ui.action("✓  Terima pesanan", true, false);
+        Button reject = ui.action("Tolak", false, true);
+        accept.setEnabled(canRespond);
+        reject.setEnabled(canRespond);
+        timer.onComplete(() -> {
             accept.setEnabled(false);
             reject.setEnabled(false);
             expiredRefresh.run();
         });
-        accept.setOnClickListener(v->decision.submit("merchant_accepted",""));
-        reject.setOnClickListener(v->showReject(a,reason->decision.submit("merchant_rejected",reason)));
-        buttons.addView(accept,a.actionLp());
-        buttons.addView(reject,a.actionLp());
-        card.addView(buttons);
-        String driver=order.optString("driver_name",order.optString("driver"));
-        if (!driver.isEmpty()) MerchantDriverCommunication.attach(a,card,order,id,display,driver);
+        accept.setOnClickListener(v -> decision.submit("merchant_accepted", ""));
+        reject.setOnClickListener(v -> showReject(a, reason -> decision.submit("merchant_rejected", reason)));
+        card.addView(ui.decisions(accept, reject));
+        String driver = a.s(order, "driver_name", "driver");
+        if (!driver.isEmpty()) MerchantDriverCommunication.attach(a, card, order, id, display, driver, false);
         return card;
     }
 
-    static Button rejectButton(MerchantBaseActivity a) {
-        boolean dark=MerchantAppSettings.isDarkMode(a);
-        Button button=a.outlineBtn("Tolak");
-        button.setTextColor(dark?0xFFFFA9BA:0xFF96284E);
-        button.setBackground(a.stroke(dark?0xFF262030:Color.WHITE,0xFFCE7994,a.dp(12)));
-        return button;
+    static boolean addItems(MerchantBaseActivity a, LinearLayout card, JSONObject order, boolean showDiscount) {
+        MerchantOrderCardUi ui = new MerchantOrderCardUi(a);
+        JSONArray items = order.optJSONArray("items");
+        int shown = 0;
+        if (items != null) for (int i = 0; i < items.length(); i++) {
+            JSONObject item = items.optJSONObject(i);
+            if (item == null) continue;
+            if (shown++ > 0) ui.divider(card, 7);
+            LinearLayout row = new LinearLayout(a);
+            row.setGravity(Gravity.TOP);
+            int qty = Math.max(1, item.optInt("qty", item.optInt("quantity", 1)));
+            TextView quantity = ui.label(qty + "×", 16, a.NAVY, true);
+            quantity.setGravity(Gravity.CENTER);
+            quantity.setMinimumHeight(a.dp(40));
+            quantity.setMinimumWidth(a.dp(42));
+            quantity.setPadding(a.dp(4), a.dp(5), a.dp(4), a.dp(5));
+            quantity.setBackground(a.round(MerchantAppSettings.isDarkMode(a) ? 0xff23415f : 0xffe1efff, a.dp(8)));
+            quantity.setContentDescription(qty + " porsi");
+            row.addView(quantity);
+            LinearLayout content = ui.column();
+            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, -2, 1);
+            params.setMarginStart(a.dp(9));
+            row.addView(content, params);
+            String name = a.s(item, "name", "menu_name", "food_name", "item_name");
+            content.addView(ui.label(name.isEmpty() ? "Menu" : name, 19, a.NAVY, true));
+
+            JSONArray options = item.optJSONArray("selected_options");
+            boolean shownChoice = false;
+            if (options != null) for (int j = 0; j < options.length(); j++) {
+                JSONObject option = options.optJSONObject(j);
+                String value = a.s(option, "name");
+                if (value.isEmpty()) continue;
+                String label = a.s(option, "label");
+                boolean topping = a.s(option, "type").toLowerCase(Locale.ROOT).contains("topping")
+                        || label.toLowerCase(Locale.ROOT).contains("topping");
+                ui.choice(content, topping ? "Topping yang dipilih" : label.isEmpty() ? "Pilihan menu" : label, Character.toTitleCase(value.charAt(0)) + value.substring(1));
+                shownChoice = true;
+            }
+            String legacy = a.s(item, "variant", "variant_name", "option", "options");
+            if (!shownChoice && !legacy.isEmpty()) ui.choice(content, "Pilihan menu", legacy);
+            if (showDiscount) {
+                long merchantBase = item.optLong("merchant_price", item.optLong("original_price", 0));
+                double discount = Math.max(0d, item.optDouble("discount_percent", 0d));
+                if (discount > 0 && item.optLong("original_price", merchantBase) > merchantBase) {
+                    String percent = discount == Math.rint(discount) ? String.valueOf((int) discount) : String.valueOf(discount);
+                    content.addView(ui.label("Diskon merchant " + percent + "% · Harga bersih dasar "
+                            + a.rupiah(merchantBase), 12, a.TEXT, true));
+                }
+            }
+            addNote(a, content, "Catatan menu", a.s(item, "note", "notes", "item_note", "catatan"));
+            card.addView(row, new LinearLayout.LayoutParams(-1, -2));
+        }
+        if (shown == 0) {
+            card.addView(ui.label("Rincian menu belum tersedia. Coba perbarui pesanan.", 13, a.TEXT, false));
+        }
+        return shown > 0;
     }
+
+    static void addCustomerNote(MerchantBaseActivity a, LinearLayout card, String note) {
+        addNote(a, card, "Catatan pelanggan", note);
+    }
+
+    private static void addNote(MerchantBaseActivity a, LinearLayout card, String title, String note) {
+        if (note.isEmpty()) return;
+        MerchantOrderCardUi ui = new MerchantOrderCardUi(a);
+        TextView text = ui.label(title + " · " + note, 13, a.TEXT, false);
+        text.setPadding(0, a.dp(6), 0, a.dp(2));
+        card.addView(text);
+    }
+
 
     static void showReject(MerchantBaseActivity a,java.util.function.Consumer<String> decision) {
         String[] reasons={"Menu habis","Restoran terlalu ramai","Restoran akan segera tutup","Pesanan tidak dapat dibuat","Lainnya"};
@@ -138,20 +158,23 @@ final class MerchantIncomingOrderCard {
         return until>0 && MerchantServerClock.now()>=until;
     }
 
-    static MerchantCountdownView addTimer(MerchantBaseActivity a,LinearLayout box,JSONObject order) {
-        MerchantCountdownView timer=new MerchantCountdownView(a,deadline(order),300000L,
-                "Sisa konfirmasi","Waktu konfirmasi habis");
-        timer.setTextSize(15);
-        addTinted(a,box,timer,0xFFFFEDC3,0xFF423220);
+    static MerchantCountdownView addTimer(MerchantBaseActivity a, LinearLayout box, JSONObject order) {
+        MerchantOrderCardUi ui = new MerchantOrderCardUi(a);
+        MerchantCountdownView timer = new MerchantCountdownView(a, deadline(order), 300000L,
+                "Sisa konfirmasi", "Waktu konfirmasi habis", true);
+        timer.setTextSize(16);
+        timer.setIncludeFontPadding(false);
+        timer.setGravity(Gravity.CENTER);
+        timer.setPadding(a.dp(8), a.dp(4), a.dp(8), a.dp(4));
+        timer.setBackground(a.round(MerchantAppSettings.isDarkMode(a) ? 0xff223a57 : 0xffe3efff, a.dp(9)));
+        TextView caption = ui.accessoryLabel("Sisa konfirmasi", 14, a.TEXT, false, R.drawable.ic_merchant_activity);
+        android.widget.FrameLayout badge = new android.widget.FrameLayout(a);
+        timer.setMinimumWidth(a.dp(68));
+        badge.addView(timer, new android.widget.FrameLayout.LayoutParams(-2, -2, Gravity.END));
+        LinearLayout row = ui.pair(caption, badge, 1.7f, 1f, 220);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        box.addView(row);
+        ui.divider(box, 6);
         return timer;
-    }
-
-    static void addTinted(MerchantBaseActivity a,LinearLayout box,TextView value,int light,int dark) {
-        value.setPadding(a.dp(10),a.dp(6),a.dp(10),a.dp(6));
-        value.setBackground(a.round(MerchantAppSettings.isDarkMode(a)?dark:light,a.dp(10)));
-        LinearLayout.LayoutParams space=new LinearLayout.LayoutParams(-1,-2);
-        space.topMargin=a.dp(4);
-        space.bottomMargin=a.dp(3);
-        box.addView(value,space);
     }
 }
