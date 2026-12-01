@@ -60,6 +60,9 @@ public class MerchantSettingsActivity extends MerchantBaseActivity {
                     if(message!=null&&!message.isEmpty())toast(message);if(updated)recreate();
                 });else alert("Versi aplikasi", "Aplikasi v"+AppUpdateClient.installedVersionName(this)+" • resource v"+MerchantResourceUpdater.installedVersion(this)+"\nPerbarui aplikasi melalui Google Play atau distribusi resmi Transiva.");
             }).setNegativeButton("Tutup",null).show()));root.addView(tools);
+        Button accounts = outlineBtn("Ganti atau tambah akun");
+        accounts.setOnClickListener(v -> MerchantAccounts.show(this, sessionManager));
+        root.addView(accounts);
         Button logout=outlineBtn("Keluar dari akun");logout.setTextColor(Color.parseColor("#DC2626"));
         logout.setOnClickListener(v->confirmLogout());root.addView(logout);
     }

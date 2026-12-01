@@ -30,7 +30,7 @@ public final class MerchantBranchesActivity extends MerchantBaseActivity {
     private TextView listFeedback;
     private double latitude = Double.NaN, longitude = Double.NaN;
     private LinearLayout root;
-    private EditText name, staffUsername, staffPassword;
+    private EditText name;
     private boolean premium;
     private String premiumUntil = "";
     private TextView status, point;
@@ -188,8 +188,9 @@ public final class MerchantBranchesActivity extends MerchantBaseActivity {
         details.addView(name);
         details.addView(tv((main ? "Toko utama" : "Cabang") + (active ? " · Dipilih" : ""), 12,
                 active ? ui.accent() : MUTED, active));
-        if (!main && !outlet.isNull("staff_username")) {
-            details.addView(tv(outlet.optString("staff_username") + (outlet.optBoolean("staff_enabled") && premium ? "" : " · Nonaktif"), 12, MUTED, false));
+        JSONArray accounts = outlet.optJSONArray("staff_accounts");
+        if (accounts != null && accounts.length() > 0) {
+            details.addView(tv(accounts.length() + " akun staf", 12, MUTED, false));
         }
         details.addView(tv(outlet.optBoolean("accepting_orders", outlet.optInt("is_open") == 1) ? "Buka" : "Tutup", 12, MUTED, false));
 
@@ -205,10 +206,7 @@ public final class MerchantBranchesActivity extends MerchantBaseActivity {
         menu.getMenu().add(0, 1, 0, "Edit profil & foto");
         menu.getMenu().add(0, 2, 1, "Pindah titik pickup");
         if (!main) menu.getMenu().add(0, 3, 2, "Hapus cabang");
-        if (!main && premium) {
-            menu.getMenu().add(0, 4, 2, "Atur login staf");
-            if (outlet.optBoolean("staff_enabled")) menu.getMenu().add(0, 5, 3, "Nonaktifkan staf");
-        }
+        if (premium) menu.getMenu().add(0, 4, 3, "Kelola akun staf");
         menu.setOnMenuItemClickListener(item -> {
             if (saving) return false;
             switch (item.getItemId()) {
@@ -230,14 +228,7 @@ public final class MerchantBranchesActivity extends MerchantBaseActivity {
                             .show();
                     break;
                 case 4:
-                    showStaffForm(id, outlet.isNull("staff_username") ? "" : outlet.optString("staff_username"));
-                    break;
-                case 5:
-                    new AlertDialog.Builder(this).setTitle("Nonaktifkan akses staf?")
-                            .setMessage("Semua sesi staf pada cabang ini akan dicabut.")
-                            .setNegativeButton("Batal", null)
-                            .setPositiveButton("Nonaktifkan", (dialog, which) -> saveStaff(id, "disable_staff", "", ""))
-                            .show();
+                    showStaffAccounts(outlet);
                     break;
                 default:
                     return false;
@@ -286,22 +277,78 @@ public final class MerchantBranchesActivity extends MerchantBaseActivity {
         }
     }
 
-    private void showStaffForm(int id, String username) {
+    private void showStaffAccounts(JSONObject outlet) {
+        int outletId = outlet.optInt("id");
+        JSONArray accounts = outlet.optJSONArray("staff_accounts");
+        if (accounts == null) {
+            alert("Akun staf", "Pembaruan server akun staf diperlukan.");
+            return;
+        }
+        java.util.List<JSONObject> entries = new java.util.ArrayList<>();
+        java.util.List<String> labels = new java.util.ArrayList<>();
+        for (int i = 0; i < accounts.length(); i++) {
+            JSONObject staff = accounts.optJSONObject(i);
+            if (staff == null) continue;
+            entries.add(staff);
+            labels.add(staff.optString("username") + " · " + MerchantAccounts.label(staff.optString("role"))
+                    + (staff.optBoolean("enabled") ? "" : " · Nonaktif"));
+        }
+        new AlertDialog.Builder(this).setTitle("Akun staf · " + outlet.optString("name"))
+                .setItems(labels.toArray(new String[0]), (dialog, index) -> {
+                    JSONObject staff = entries.get(index);
+                    new AlertDialog.Builder(this).setTitle(staff.optString("username"))
+                            .setNegativeButton("Kembali", (d, w) -> showStaffAccounts(outlet))
+                            .setPositiveButton(staff.optBoolean("enabled") ? "Edit" : "Aktifkan",
+                                    (d, w) -> showStaffForm(outletId, staff))
+                            .setNeutralButton(staff.optBoolean("enabled") ? "Nonaktifkan" : null,
+                                    (d, w) -> confirmDisableStaff(outletId, staff))
+                            .show();
+                })
+                .setPositiveButton("Tambah staf", (d, w) -> showStaffForm(outletId, null))
+                .setNegativeButton("Tutup", null).show();
+    }
+
+    private void confirmDisableStaff(int outletId, JSONObject staff) {
+        new AlertDialog.Builder(this).setTitle("Nonaktifkan " + staff.optString("username") + "?")
+                .setMessage("Sesi akun staf ini akan diakhiri.")
+                .setNegativeButton("Batal", null)
+                .setPositiveButton("Nonaktifkan", (d, w) ->
+                        saveStaff(outletId, staff.optLong("id"), "disable_staff", "", "", ""))
+                .show();
+    }
+
+    private void showStaffForm(int outletId, JSONObject staff) {
         LinearLayout fields = new LinearLayout(this);
         fields.setOrientation(LinearLayout.VERTICAL);
+        fields.setPadding(dp(20), dp(8), dp(20), dp(8));
         EditText user = input("Username, contoh staff.palu", InputType.TYPE_CLASS_TEXT);
-        user.setText(username.isEmpty() ? "staff." : username);
+        user.setText(staff == null ? "staff." : staff.optString("username"));
         EditText password = staffPasswordField();
         fields.addView(user);
         fields.addView(password);
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Login staf cabang")
+        fields.addView(sub("Peran staf"));
+        android.widget.Spinner role = new android.widget.Spinner(this);
+        boolean legacy = staff != null && MerchantAccounts.GENERAL.equals(staff.optString("role"));
+        String[] roles = legacy
+                ? new String[]{MerchantAccounts.CASHIER, MerchantAccounts.ORDERS, MerchantAccounts.GENERAL}
+                : new String[]{MerchantAccounts.CASHIER, MerchantAccounts.ORDERS};
+        String[] labels = new String[roles.length];
+        int selected = 0;
+        for (int i = 0; i < roles.length; i++) {
+            labels[i] = MerchantAccounts.label(roles[i]);
+            if (staff != null && roles[i].equals(staff.optString("role"))) selected = i;
+        }
+        role.setAdapter(new android.widget.ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, labels));
+        role.setSelection(selected);
+        fields.addView(role);
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle(staff == null ? "Tambah akun staf" : "Edit akun staf")
                 .setView(fields).setNegativeButton("Batal", null).setPositiveButton("Simpan", null).show();
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             if (!validateStaff(user, password)) return;
-            String newUsername = user.getText().toString().trim();
-            String newPassword = password.getText().toString();
+            long staffId = staff == null ? 0 : staff.optLong("id");
+            saveStaff(outletId, staffId, "save_staff", user.getText().toString().trim(),
+                    password.getText().toString(), roles[role.getSelectedItemPosition()]);
             dialog.dismiss();
-            saveStaff(id, "save_staff", newUsername, newPassword);
         });
     }
 
@@ -325,7 +372,7 @@ public final class MerchantBranchesActivity extends MerchantBaseActivity {
         return true;
     }
 
-    private void saveStaff(int id, String action, String username, String password) {
+    private void saveStaff(int id, long staffId, String action, String username, String password, String role) {
         if (saving) return;
         saving = true;
         boolean queued = MerchantNetworkExecutor.executeWrite("branch-staff:" + id, () -> {
@@ -333,7 +380,9 @@ public final class MerchantBranchesActivity extends MerchantBaseActivity {
                 JSONObject payload = new JSONObject();
                 payload.put("action", action);
                 payload.put("restaurant_id", id);
+                payload.put("staff_id", staffId);
                 if ("save_staff".equals(action)) {
+                    payload.put("staff_role", role);
                     payload.put("staff_username", username);
                     payload.put("staff_password", password);
                 }
@@ -364,14 +413,7 @@ public final class MerchantBranchesActivity extends MerchantBaseActivity {
         name.setText(draftName);
         name.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(120)});
         root.addView(name);
-        if (premium) {
-            root.addView(title("Login staf cabang"));
-            staffUsername = input("Username, contoh staff.palu", InputType.TYPE_CLASS_TEXT);
-            staffUsername.setText("staff.");
-            staffPassword = staffPasswordField();
-            root.addView(staffUsername);
-            root.addView(staffPassword);
-        }
+        if (premium) root.addView(sub("Setelah cabang dibuat, tambahkan akun Kasir dan Pesanan lewat Kelola akun staf."));
         Button map = outlineBtn("Pilih titik pickup di peta");
         map.setOnClickListener(v -> openMap());
         root.addView(map);
@@ -463,9 +505,6 @@ public final class MerchantBranchesActivity extends MerchantBaseActivity {
             status.setText("Isi nama cabang dan pilih titik pickup di peta.");
             return;
         }
-        if (premium && !validateStaff(staffUsername, staffPassword)) return;
-        final String staffLogin = premium ? staffUsername.getText().toString().trim() : "";
-        final String staffSecret = premium ? staffPassword.getText().toString() : "";
         final double lat = latitude, lng = longitude;
         final int source = selectedSource();
         final String key = requestKey;
@@ -480,10 +519,6 @@ public final class MerchantBranchesActivity extends MerchantBaseActivity {
                 payload.put("longitude", lng);
                 payload.put("copy_from", source);
                 payload.put("request_key", key);
-                if (!staffLogin.isEmpty()) {
-                    payload.put("staff_username", staffLogin);
-                    payload.put("staff_password", staffSecret);
-                }
                 JSONObject result = new JSONObject(postJson(ENDPOINT, payload));
                 if (!result.optBoolean("success")) throw new IllegalStateException(result.optString("message"));
                 String id = result.getString("restaurant_id");

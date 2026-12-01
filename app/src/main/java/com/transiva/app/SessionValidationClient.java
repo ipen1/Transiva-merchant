@@ -35,6 +35,7 @@ public final class SessionValidationClient {
             HttpURLConnection conn = null;
             try {
                 conn = MerchantApiClient.open(app, URL_VALIDATE);
+                conn.setRequestProperty("Authorization", "Bearer " + token);
                 conn.setRequestMethod("GET");
                 conn.setConnectTimeout(10000);
                 conn.setReadTimeout(12000);
@@ -44,8 +45,12 @@ public final class SessionValidationClient {
                 String code = "";
                 try { code = new JSONObject(raw).optString("code", ""); } catch (Exception ignored) {}
 
+                if (!token.equals(session.getToken())) return;
                 if ((status == 401 || status == 403) && ForceLogoutManager.isForceLogoutCode(code)) {
-                    ForceLogoutManager.execute(app, code.isEmpty() ? "SESSION_REVOKED" : code);
+                    final String reason = code.isEmpty() ? "SESSION_REVOKED" : code;
+                    new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
+                        if (token.equals(session.getToken())) ForceLogoutManager.execute(app, reason);
+                    });
                 } else if (status >= 200 && status < 300) {
                     session.touchSession();
                 }

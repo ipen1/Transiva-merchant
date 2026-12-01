@@ -60,7 +60,10 @@ public class TransivaFirebaseService extends FirebaseMessagingService {
         }
 
         SessionManager session = new SessionManager(this);
-        if (!session.isLoggedIn() || !"merchant".equalsIgnoreCase(session.getRole())) return;
+        if (!session.isLoggedIn() || !"merchant".equalsIgnoreCase(session.getRole())
+                || MerchantAccounts.CASHIER.equals(session.merchantStaffRole())) return;
+        boolean orderStaff = session.isMerchantStaff() && MerchantAccounts.ORDERS.equals(session.merchantStaffRole());
+        if (orderStaff && !session.getRestaurantId().equals(value(data, "restaurant_id", ""))) return;
         String receivedForToken = session.getToken();
         String targetUser = value(data, "target_user_id", "");
         if (!targetUser.isEmpty() && !targetUser.equals(session.getUserId())) return;
@@ -142,7 +145,7 @@ public class TransivaFirebaseService extends FirebaseMessagingService {
 
         createChannels();
 
-        Intent target = waitingStatus ? new Intent(this,MerchantOrdersActivity.class) : targetIntent(type, status, signal);
+        Intent target = waitingStatus || orderStaff ? new Intent(this,MerchantOrdersActivity.class) : targetIntent(type, status, signal);
         target.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_NEW_TASK);
         target.putExtra("notification_type", type);
         target.putExtra("notification_status", status);

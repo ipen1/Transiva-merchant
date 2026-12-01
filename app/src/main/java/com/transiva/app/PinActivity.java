@@ -195,6 +195,14 @@ public class PinActivity extends Activity {
                 new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER);
         page.addView(progressBar, progressLp);
 
+        TextView accounts = text("Ganti atau tambah akun", 13, "#64748B", true);
+        accounts.setGravity(Gravity.CENTER);
+        accounts.setMinHeight(dp(48));
+        accounts.setOnClickListener(v -> {
+            if (!loading && !logoutPending) MerchantAccounts.show(this, session);
+        });
+        root.addView(accounts, new LinearLayout.LayoutParams(-1, -2));
+
         TextView logout = text("Keluar akun", 13, "#64748B", true);
         logout.setGravity(Gravity.CENTER);
         logout.setPadding(dp(16), dp(12), dp(16), dp(12));

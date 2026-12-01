@@ -84,6 +84,10 @@ public class LoginActivity extends MerchantAuthActivity {
             updateLoginStep(false);
         }
 
+        if (savedInstanceState == null) {
+            String selected = getIntent().getStringExtra(MerchantAccounts.EXTRA_USERNAME);
+            if (selected != null && !selected.isEmpty()) selectSaved(selected);
+        }
         try {
             TransivaNotificationPermission.ask(this);
         } catch (Exception error) {
@@ -143,6 +147,13 @@ public class LoginActivity extends MerchantAuthActivity {
         loadingLp.gravity = Gravity.CENTER; loginCard.addView(loadingView, loadingLp);
         previous = authText("← Ganti nama pengguna", 14, true); previous.setGravity(Gravity.CENTER);
         previous.setMinHeight(dp(48)); loginCard.addView(previous);
+        if (MerchantAccounts.hasProfiles(this)) {
+            TextView saved = authText("Pilih akun tersimpan", 14, true);
+            saved.setGravity(Gravity.CENTER);
+            saved.setMinHeight(dp(48));
+            saved.setOnClickListener(v -> { if (!loading) MerchantAccounts.pickSaved(this, this::selectSaved); });
+            loginCard.addView(saved);
+        }
         TextView register = authText("Belum bergabung? Daftar Merchant →", 14, true);
         register.setGravity(Gravity.CENTER); register.setMinHeight(dp(56)); authRoot.addView(register);
         TextView legal = authText("Kebijakan Privasi  •  Syarat & Ketentuan", 12, false);
@@ -157,6 +168,12 @@ public class LoginActivity extends MerchantAuthActivity {
         previous.setOnClickListener(v -> returnToUsername());
         register.setOnClickListener(v -> {if(!loading) openRegister();});
         updateLoginStep(false); mountAuth();
+    }
+
+    private void selectSaved(String username) {
+        returnToUsername();
+        usernameInput.setText(username);
+        advanceLogin();
     }
 
     private void advanceLogin() {
@@ -343,25 +360,14 @@ public class LoginActivity extends MerchantAuthActivity {
                     Log.w(TAG, "Legacy session gagal", error);
                 }
 
-                Log.d(
-                        TAG,
-                        "Session valid role=" + session.getRole()
-                                + ", user=" + session.getUsername()
-                                + ", tokenLength="
-                                + session.getToken().length()
-                );
+                MerchantAccounts.remember(this, session);
 
                 if (!session.isMerchantStaff()) MerchantLoginRepository.syncFcmAfterLogin(LoginActivity.this, result.user);
 
                 showMessage("Login berhasil", true);
                 setLoading(true);
 
-                String finalRole = role;
-
-                mainHandler.postDelayed(
-                        () -> { if (session.isMerchantStaff()) openRolePage(finalRole); else openPinPage(finalRole); },
-                        500
-                );
+                openAccountHome(session);
             });
         });
         if (!accepted) {
@@ -380,23 +386,11 @@ public class LoginActivity extends MerchantAuthActivity {
 
 
 
-    private void openPinPage(String role) {
+    private void openAccountHome(SessionManager session) {
         if (isFinishing() || isDestroyed()) return;
-        Intent intent = new Intent(this, PinActivity.class);
-        intent.putExtra("native_role", normalizeRole(role));
-        intent.addFlags(
-                Intent.FLAG_ACTIVITY_NEW_TASK
-                        | Intent.FLAG_ACTIVITY_CLEAR_TASK
-                        | Intent.FLAG_ACTIVITY_CLEAR_TOP
-        );
-        startActivity(intent);
-        finish();
-    }
-
-    private void openRolePage(String role) {
-        Intent intent = new Intent(this, MerchantDashboardActivity.class);
+        Intent intent = new Intent(this, MerchantAccounts.destination(session));
         intent.putExtra("native_role", "merchant");
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        intent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TASK);
         startActivity(intent);
         finish();
     }

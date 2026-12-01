@@ -119,7 +119,8 @@ public class MerchantOrdersActivity extends MerchantBaseActivity {
 
     private void build() {
         root = new LinearLayout(this);
-        setContentView(page(root));
+        if (staffRole(MerchantAccounts.ORDERS)) setContentView(page(root, new View(this)));
+        else setContentView(page(root));
         LinearLayout banner=new LinearLayout(this);
         banner.setOrientation(LinearLayout.VERTICAL);
         banner.setPadding(dp(14), dp(11), dp(12), dp(11));
@@ -130,7 +131,7 @@ public class MerchantOrdersActivity extends MerchantBaseActivity {
         header.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout copy = new LinearLayout(this);
         copy.setOrientation(LinearLayout.VERTICAL);
-        TextView heading = tv(isStaff() ? "Aktivitas Cabang" : "Aktivitas Semua Cabang", 21, Color.WHITE, true);
+        TextView heading = tv(staffRole(MerchantAccounts.ORDERS) ? "Pesanan Masuk" : isStaff() ? "Aktivitas Cabang" : "Aktivitas Semua Cabang", 21, Color.WHITE, true);
         heading.setIncludeFontPadding(false);
         copy.addView(heading);
         realtimeStatus = tv("● Menghubungkan ke server…", 12, 0xffddedff, false);
@@ -148,6 +149,14 @@ public class MerchantOrdersActivity extends MerchantBaseActivity {
         LinearLayout.LayoutParams statusLp=new LinearLayout.LayoutParams(-1,-2);
         statusLp.bottomMargin=dp(8);
         root.addView(banner,statusLp);
+        if (staffRole(MerchantAccounts.ORDERS)) {
+            Button account = outlineBtn("Akun · " + username());
+            account.setOnClickListener(v -> {
+                if (updating) toast("Tunggu perubahan pesanan selesai.");
+                else showAccountActions();
+            });
+            root.addView(account);
+        }
 
         LinearLayout tabs = new LinearLayout(this);
         tabs.setPadding(dp(4), dp(4), dp(4), dp(4));
@@ -384,13 +393,17 @@ public class MerchantOrdersActivity extends MerchantBaseActivity {
 
     private String currentAccountCacheName(){
         SessionManager session = new SessionManager(this);
-        return ORDER_CACHE_PREF + "_" + session.getId() + "_" + (isStaff() ? "staff_" + session.getRestaurantId() : "all_outlets");
+        String scope = session.isMerchantStaff()
+                ? "staff_" + session.getRestaurantId() + "_" + session.getUsername() + "_" + session.merchantStaffRole()
+                : "all_outlets";
+        return ORDER_CACHE_PREF + "_" + session.getId() + "_" + scope;
     }
 
     private String orderCacheName(){
         return (screenAccountKey.isEmpty()?currentAccountCacheName():screenAccountKey) + "_outlet_" + outletFilter;
     }
-    private boolean sameAccount(){return !screenAccountKey.isEmpty()&&screenAccountKey.equals(currentAccountCacheName());}
+    private boolean sameAccount(){return screenToken().equals(sessionManager.getToken()) && !screenAccountKey.isEmpty()
+                && screenAccountKey.equals(currentAccountCacheName());}
     private void saveOrderCache(String scope,JSONArray orders,long serverTimeMs){
         if(!sameAccount() || ("active".equals(scope) && activePageId > 0))return;
         try{getSharedPreferences(orderCacheName(),MODE_PRIVATE).edit().putString(scope,orders.toString()).putLong(scope+"_saved",System.currentTimeMillis()).putLong(scope+"_server",serverTimeMs).apply();}catch(Exception ignored){}

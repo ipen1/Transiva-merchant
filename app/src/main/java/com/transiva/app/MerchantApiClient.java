@@ -33,7 +33,8 @@ public final class MerchantApiClient {
         if (context == null || connection == null) return;
         Context app = context.getApplicationContext();
         SessionManager session = new SessionManager(app);
-        String token = session.getToken();
+        String token = context instanceof MerchantBaseActivity
+                ? ((MerchantBaseActivity) context).screenToken() : session.getToken();
         if (token != null && !token.trim().isEmpty()) {
             connection.setRequestProperty("Authorization", "Bearer " + token.trim());
         }

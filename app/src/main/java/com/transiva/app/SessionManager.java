@@ -116,6 +116,7 @@ public class SessionManager {
             e.putString("name", clean.optString("name", ""));
             e.putString("role", role);
             e.putString("merchant_access", clean.optString("merchant_access", "owner"));
+            e.putString("merchant_staff_role", clean.optString("merchant_staff_role", MerchantAccounts.GENERAL));
             e.remove("selected_merchant_branch");
             e.putString("phone", clean.optString("phone", ""));
             e.remove("token");
@@ -703,6 +704,10 @@ public class SessionManager {
         } catch (Exception ignored) {
             return "";
         }
+    }
+
+    public String merchantStaffRole() {
+        return prefs.getString("merchant_staff_role", MerchantAccounts.GENERAL);
     }
 
     public boolean isMerchantStaff() {

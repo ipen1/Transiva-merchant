@@ -43,6 +43,22 @@ public class MerchantBaseActivity extends Activity {
     protected SessionManager sessionManager;
     static final String EXTRA_BRANCH = "transiva_selected_branch";
     private String branchId;
+    private String screenToken = "";
+
+    final String screenToken() { return screenToken; }
+
+    protected final boolean staffRole(String role) {
+        return isStaff() && role.equals(sessionManager.merchantStaffRole());
+    }
+
+    protected final void showAccountActions() {
+        new AlertDialog.Builder(this).setTitle(username())
+                .setItems(new String[]{"Ganti atau tambah akun", "Keluar akun"}, (d, i) -> {
+                    if (i == 0) MerchantAccounts.show(this, sessionManager);
+                    else new AlertDialog.Builder(this).setTitle("Keluar dari akun?")
+                            .setNegativeButton("Batal", null).setPositiveButton("Keluar", (a, b) -> logout()).show();
+                }).setNegativeButton("Tutup", null).show();
+    }
 
     final String branchId() { return branchId == null ? "" : branchId; }
 
@@ -73,6 +89,7 @@ public class MerchantBaseActivity extends Activity {
         MerchantWindowInsets.enable(getWindow(), !MerchantAppSettings.isDarkMode(this));
         getWindow().setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         sessionManager = new SessionManager(this);
+        screenToken = sessionManager.getToken();
         branchId = getIntent().getStringExtra(EXTRA_BRANCH);
         if (branchId == null) branchId = sessionManager.get("selected_merchant_branch");
         if (isStaff()) branchId = sessionManager.getRestaurantId();
@@ -97,6 +114,7 @@ public class MerchantBaseActivity extends Activity {
 
     @Override protected void onResume(){
         super.onResume();
+        if (!screenToken.equals(sessionManager.getToken())) { finish(); return; }
         MerchantAppSettings.apply(this);
         RootSecurityGuard.protect(this);
         SessionValidationClient.validate(this);
@@ -337,11 +355,11 @@ public class MerchantBaseActivity extends Activity {
     protected String postForm(String link,JSONObject fields,Uri fileUri,String fileField,String fileName)throws Exception{return MerchantHttpClient.postMultipart(this,link,fields,fileUri,fileField,fileName,"image/jpeg");}
     protected void setButtonLoading(Button button,boolean loading,String normalText,String loadingText){MerchantUiHelpers.setButtonLoading(this,button,loading,normalText,loadingText);}
     protected String humanBytes(long bytes){return MerchantUiHelpers.humanBytes(bytes);}
-    void handleSessionExpired(){toast("Sesi merchant berakhir. Silakan login ulang.");logout();}
+    void handleSessionExpired(){if(isFinishing()||isDestroyed()||!screenToken.equals(sessionManager.getToken()))return;toast("Sesi merchant berakhir. Silakan login ulang.");logout();}
 
     private boolean logoutPending;
     protected void logout(){
-        if(logoutPending)return;
+        if(logoutPending||!screenToken.equals(sessionManager.getToken()))return;
         if(sessionManager==null || sessionManager.getToken().isEmpty()){completeLogout();return;}
         logoutPending=true;
         String token=sessionManager.getToken();

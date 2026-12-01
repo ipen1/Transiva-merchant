@@ -419,6 +419,7 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
     }
     private void go(String next) {
         if (busy || pending!=null || book==null) return;
+        if (staffRole(MerchantAccounts.CASHIER) && !("home".equals(next)||"sale".equals(next)||"receipt".equals(next))) return;
         closeDrawer();
         if(requiresPin(next)){unlock(()->{deferredMenu=next;load(false);});return;}
         screen=next;
@@ -438,7 +439,9 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         View menu=action("",R.drawable.ic_merchant_menu,this::drawer,topColor,foreground,topColor,44);
         menu.setContentDescription("Buka menu");top.addView(menu,new LinearLayout.LayoutParams(dp(44),-2));
         weight(top,text("Kasir Transiva",20,foreground,true),4);
-        top.addView(action("‹  Merchant",0,this::exit,topColor,"sale".equals(screen)?Color.WHITE:ACCENT,0xff8ab1eb,44));
+        boolean cashier = staffRole(MerchantAccounts.CASHIER);
+        top.addView(action(cashier ? "Akun" : "‹  Merchant",0,cashier ? this::posAccountActions : this::exit,
+                topColor,"sale".equals(screen)?Color.WHITE:ACCENT,0xff8ab1eb,44));
         body.addView(top);
         scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.setClipToPadding(false);
         body.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
@@ -464,7 +467,7 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         }
         if (checkoutBar!=null) body.addView(checkoutBar);
         dock=horizontal();dock.setBackgroundColor(Color.WHITE);
-        for (String key:new String[]{"home","sale","history"}) {
+        for (String key:cashier?new String[]{"home","sale"}:new String[]{"home","sale","history"}) {
             boolean selected=key.equals(screen);
             LinearLayout tab=vertical();tab.setGravity(Gravity.CENTER_HORIZONTAL);tab.setMinimumHeight(dp(52));
             View marker=new View(this);marker.setBackgroundColor(selected?ACCENT:Color.TRANSPARENT);
@@ -479,7 +482,19 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         ViewCompat.requestApplyInsets(shell);
     }
     private TextView center(TextView text) { text.setGravity(Gravity.CENTER);return text; }
+    private void posAccountActions() {
+        if (busy || pending!=null) {
+            toast("Selesaikan penyimpanan terlebih dahulu.");
+        } else if (cart.isEmpty()) {
+            showAccountActions();
+        } else {
+            confirm("Kosongkan keranjang?", "Barang di keranjang akan dihapus sebelum membuka menu akun.",
+                    () -> { cart.clear(); render(); showAccountActions(); });
+        }
+    }
+
     private void drawer() {
+        if (staffRole(MerchantAccounts.CASHIER)) { posAccountActions(); return; }
         if (busy || pending!=null || book==null || overlay!=null) return;
         overlay=new FrameLayout(this);overlay.setBackgroundColor(0xb60c2246);
         overlay.setOnClickListener(v->closeDrawer());shell.addView(overlay,new FrameLayout.LayoutParams(-1,-1));
@@ -503,6 +518,7 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
                 entry.setSelected(active);links.addView(entry);
             }
         }
+        place(links,action("Akun",glyph("staff"),()->{closeDrawer();posAccountActions();},false),8);
         if(!isStaff()) place(links,action("🔒 Atur kunci menu Kasir",0,()->{closeDrawer();configureLocks();},false),8);
         body.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
         close.requestFocus();
@@ -581,6 +597,11 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         return Math.max(0,amount);
     }
     private void home() {
+        if (staffRole(MerchantAccounts.CASHIER)) {
+            place(content,text("Siap melayani pelanggan",18,INK,true),8);
+            place(content,action("Mulai Transaksi",glyph("sale"),()->go("sale"),true),8);
+            return;
+        }
         String now=day(System.currentTimeMillis());
         JSONArray sales=reportSales();
         boolean hiddenFinance=requiresPin("report");
