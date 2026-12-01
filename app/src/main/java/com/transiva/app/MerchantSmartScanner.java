@@ -2,6 +2,7 @@ package com.transiva.app;
 
 import android.content.Context;
 import android.graphics.Color;
+import android.graphics.Matrix;
 import android.graphics.Rect;
 import android.os.SystemClock;
 import android.util.Size;
@@ -22,9 +23,6 @@ import androidx.camera.core.resolutionselector.ResolutionSelector;
 import androidx.camera.core.resolutionselector.ResolutionStrategy;
 import androidx.camera.lifecycle.ProcessCameraProvider;
 import androidx.camera.view.PreviewView;
-import androidx.camera.view.transform.CoordinateTransform;
-import androidx.camera.view.transform.ImageProxyTransformFactory;
-import androidx.camera.view.transform.OutputTransform;
 import androidx.core.content.ContextCompat;
 import androidx.lifecycle.Lifecycle;
 import androidx.lifecycle.LifecycleOwner;
@@ -46,7 +44,6 @@ final class MerchantSmartScanner extends FrameLayout implements LifecycleOwner {
     private final Executor main;
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final MerchantBarcodeReader reader = new MerchantBarcodeReader();
-    private final ImageProxyTransformFactory coordinates = new ImageProxyTransformFactory();
     private final Consumer<String> result;
     private final Consumer<String> status;
     private final Runnable resetZoom = () -> zoomToWide();
@@ -71,7 +68,6 @@ final class MerchantSmartScanner extends FrameLayout implements LifecycleOwner {
         this.status = status;
         main = ContextCompat.getMainExecutor(context);
         lifecycle.setCurrentState(Lifecycle.State.CREATED);
-        coordinates.setUsingCropRect(true);
 
         setBackgroundColor(Color.BLACK);
         preview = new PreviewView(context);
@@ -184,10 +180,17 @@ final class MerchantSmartScanner extends FrameLayout implements LifecycleOwner {
                     result.accept(detection.code);
                 });
             } else if (detection.region != null) {
-                OutputTransform source = coordinates.getOutputTransform(image);
-                main.execute(() -> {
-                    if (current(token)) track(detection.region, width, height, source);
-                });
+                MerchantBarcodeReader.Region region = detection.region;
+                // Detection uses the crop as its origin. Sensor mapping uses the full image buffer.
+                float[] focusPoint = {crop.left + (region.left + region.right) * .5f,
+                        crop.top + (region.top + region.bottom) * .5f};
+                Matrix bufferToSensor = new Matrix();
+                if (image.getImageInfo().getSensorToBufferTransformMatrix().invert(bufferToSensor)) {
+                    bufferToSensor.mapPoints(focusPoint);
+                    main.execute(() -> {
+                        if (current(token)) track(region, width, height, focusPoint);
+                    });
+                }
             }
         } finally {
             image.close();
@@ -198,7 +201,7 @@ final class MerchantSmartScanner extends FrameLayout implements LifecycleOwner {
         return running && camera != null && token == session;
     }
 
-    private void track(MerchantBarcodeReader.Region region, int width, int height, OutputTransform source) {
+    private void track(MerchantBarcodeReader.Region region, int width, int height, float[] focusPoint) {
         long now = SystemClock.elapsedRealtime();
         boolean stable = previousCandidate != null && now - lastCandidate < 450
                 && region.vertical == previousCandidate.vertical
@@ -208,11 +211,10 @@ final class MerchantSmartScanner extends FrameLayout implements LifecycleOwner {
         previousCandidate = region;
         if (!stable) return;
         if (now - lastFocus >= 750) {
-            OutputTransform target = preview.getOutputTransform();
-            if (target != null) {
-                float[] point = {(region.left + region.right) * .5f, (region.top + region.bottom) * .5f};
-                new CoordinateTransform(source, target).mapPoints(point);
-                focus(point[0], point[1]);
+            Matrix sensorToView = preview.getSensorToViewTransform();
+            if (sensorToView != null) {
+                sensorToView.mapPoints(focusPoint);
+                focus(focusPoint[0], focusPoint[1]);
             }
         }
         ZoomState state = camera.getCameraInfo().getZoomState().getValue();
