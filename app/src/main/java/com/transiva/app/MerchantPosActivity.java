@@ -63,7 +63,7 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
     private boolean pinConfigured;
     private JSONObject recentReceipt;
     @Override public String posGrant(){return grant;}
-    private com.journeyapps.barcodescanner.DecoratedBarcodeView cameraScanner;
+    private MerchantSmartScanner cameraScanner;
     private android.media.ToneGenerator scanTone;
     private String scanMode="";
     private final MerchantPosCamera scanCamera=new MerchantPosCamera();
@@ -145,10 +145,10 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         super.onConfigurationChanged(configuration);
         if (shell!=null) shell.post(()->{if (alive()) render();});
     }
-    @Override protected void onResume(){super.onResume();foreground=true;if(cameraScanner!=null)cameraScanner.resume();}
-    @Override protected void onPause(){foreground=false;if(cameraScanner!=null)cameraScanner.pause();externalCode.setLength(0);super.onPause();}
+    @Override protected void onResume(){super.onResume();foreground=true;if(cameraScanner!=null)cameraScanner.start();}
+    @Override protected void onPause(){foreground=false;if(cameraScanner!=null)cameraScanner.stop();externalCode.setLength(0);super.onPause();}
     @Override protected void onDestroy() {
-        if(cameraScanner!=null)cameraScanner.pause();
+        if(cameraScanner!=null)cameraScanner.dispose();
         if(scanTone!=null)scanTone.release();
         grantTimer.removeCallbacks(expirePin);printers.close();worker.shutdown();super.onDestroy();
     }
@@ -414,7 +414,7 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         if ("sale".equals(next) && cart.isEmpty()) load(false); else render();
     }
     private void render() {
-        if(cameraScanner!=null){cameraScanner.pause();cameraScanner=null;}
+        if(cameraScanner!=null){cameraScanner.dispose();cameraScanner=null;}
         shell.removeAllViews();overlay=null;checkoutBar=null;saleResults=null;
         if(!"sale".equals(screen)){scanMode="";torchRequested=false;}
         body=vertical();
@@ -1488,7 +1488,8 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
     private void scanSale(){
         LinearLayout panel=card(), row=horizontal(), details=vertical();
         details.addView(text("camera".equals(scanMode)?"Scan dengan kamera":"Scanner eksternal",16,INK,true));
-        place(details,text("camera".equals(scanMode)?"Arahkan kamera ke barcode.":"Gunakan scanner USB OTG atau Bluetooth yang terhubung sebagai keyboard.",12,INK,false),4);
+        TextView scanStatus=text("camera".equals(scanMode)?"Mencari barcode…":"Gunakan scanner USB OTG atau Bluetooth yang terhubung sebagai keyboard.",12,INK,false);
+        place(details,scanStatus,4);
         place(details,action("Ganti mode",0,this::scan,false),5);
         place(details,action("Kembali ke katalog",0,()->{scanMode="";torchRequested=false;render();},false),5);
         if("external".equals(scanMode))place(details,action("Pengaturan Bluetooth",0,()->{
@@ -1501,26 +1502,22 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
                 place(details,MerchantPosCamera.flashButton(this,()->torchRequested,on->{
                     if(cameraScanner==null)return;
                     torchRequested=on;
-                    MerchantPosCamera.setFlash(cameraScanner,on);
+                    cameraScanner.setTorch(on);
                 }),5);
             if(checkSelfPermission(android.Manifest.permission.CAMERA)!=android.content.pm.PackageManager.PERMISSION_GRANTED){
                 scanMode="";sale();return;
             }
-            cameraScanner=new com.journeyapps.barcodescanner.DecoratedBarcodeView(this);
-            cameraScanner.setStatusText("");
-            if(torchRequested)cameraScanner.setTorchOn();
-            row.addView(cameraScanner,new LinearLayout.LayoutParams(dp(screenWidthDp()<360?115:153),dp(115)));
-            cameraScanner.decodeContinuous(new com.journeyapps.barcodescanner.BarcodeCallback(){
-                public void barcodeResult(com.journeyapps.barcodescanner.BarcodeResult result){
-                    if(!foreground||busy||pending!=null||!"camera".equals(scanMode))return;
-                    String value=result.getText();
-                    if(scanCamera.accepts(value,android.os.SystemClock.elapsedRealtime()))scanResult(value,true);
-                }
-            });
+            cameraScanner=new MerchantSmartScanner(this,value->{
+                if(!foreground||busy||pending!=null||!"camera".equals(scanMode))return;
+                if(scanCamera.accepts(value,android.os.SystemClock.elapsedRealtime()))scanResult(value,true);
+            },scanStatus::setText);
+            cameraScanner.setTorch(torchRequested);
+            int previewWidth=dp(screenWidthDp()<360?120:160);
+            row.addView(cameraScanner,new LinearLayout.LayoutParams(previewWidth,previewWidth*3/4));
         }
         panel.addView(row);
         place(content,panel,8);
-        if(cameraScanner!=null&&foreground)cameraScanner.resume();
+        if(cameraScanner!=null&&foreground)cameraScanner.start();
         place(content,text("Daftar belanja",18,INK,true),10);
         saleResults=vertical();place(content,saleResults,4);fillScanned(saleResults);
         checkoutBar=checkoutPanel();

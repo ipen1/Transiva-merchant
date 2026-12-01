@@ -4,8 +4,6 @@ import android.content.Context;
 import android.content.pm.PackageManager;
 import android.widget.Button;
 
-import com.journeyapps.barcodescanner.DecoratedBarcodeView;
-
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
@@ -41,7 +39,4 @@ final class MerchantPosCamera {
         return flash;
     }
 
-    static void setFlash(DecoratedBarcodeView scanner,boolean on) {
-        if(on)scanner.setTorchOn();else scanner.setTorchOff();
-    }
 }
