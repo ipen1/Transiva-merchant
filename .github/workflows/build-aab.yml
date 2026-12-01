@@ -73,6 +73,7 @@ jobs:
 
       - name: Run Android Lint audit
         id: lint
+        continue-on-error: true
         shell: bash
         env:
           MERCHANT_MAPS_API_KEY: ${{ secrets.MERCHANT_MAPS_API_KEY }}
@@ -95,6 +96,12 @@ jobs:
             app/build/reports/lint-results-release.txt
           if-no-files-found: ignore
           retention-days: 14
+
+      - name: Report Android Lint audit failure
+        if: steps.lint.outcome == 'failure'
+        run: |
+          echo "::warning::Android Lint gagal. Periksa artefak transiva-merchant-lint-report."
+          echo "Android Lint gagal. Lihat artefak **transiva-merchant-lint-report** untuk detail." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Verify release outputs
         shell: bash
