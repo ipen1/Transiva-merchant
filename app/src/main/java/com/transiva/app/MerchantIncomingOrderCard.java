@@ -22,7 +22,7 @@ final class MerchantIncomingOrderCard {
         String display = a.s(order, "order_id", "id");
         String id = a.s(order, "id", "order_numeric_id", "order_db_id", "order_id");
         String suffix = display.length() > 8 ? display.substring(display.length() - 8) : display;
-        ui.header(card, "Pesanan baru", a.s(order, "restaurant_name"),
+        ui.header(card, display.startsWith("FGS-") ? "Pesanan gabungan baru" : "Pesanan baru", a.s(order, "restaurant_name"),
                 a.s(order, "customer_name", "customer_username"), suffix, display, true);
         boolean hasItems = addItems(a, card, order, false);
         addCustomerNote(a, card, a.s(order, "customer_note"));

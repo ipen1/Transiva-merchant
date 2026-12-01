@@ -538,9 +538,11 @@ public class MerchantOrdersActivity extends MerchantBaseActivity {
         boolean pending = "pending".equalsIgnoreCase(status);
         String shortId = displayId.lastIndexOf('-') >= 0 ? displayId.substring(displayId.lastIndexOf('-') + 1)
                 : displayId.length() > 8 ? displayId.substring(displayId.length() - 8) : displayId;
+        boolean grouped = displayId.startsWith("FGS-");
         String customer = s(o, "customer_name", "customer", "name", "customer_username");
         ui.header(box, pending ? "Pesanan baru" : statusLabel(status), s(o, "restaurant_name"),
                 customer, shortId, displayId, pending);
+        if (grouped) box.addView(tv("Pengantaran gabungan", 13, BLUE, true));
         String phone = s(o, "customer_phone", "phone");
         String address = s(o, "delivery_address", "destination_address", "address");
         String driver = s(o, "driver", "driver_name");
@@ -567,7 +569,7 @@ public class MerchantOrdersActivity extends MerchantBaseActivity {
         info.addView(tv("Nomor lengkap: "+displayId,12,MUTED,false));
         if(!phone.isEmpty())info.addView(tv("Telepon pelanggan: "+phone,12,TEXT,false));
         if(!address.isEmpty())info.addView(tv("Alamat pengantaran: "+address,12,TEXT,false));
-        info.addView(tv("Kurir: "+(driver.isEmpty()?"Belum ditugaskan":driver),12,MUTED,false));
+        info.addView(tv("Kurir: "+(grouped?"Driver gabungan sudah ditugaskan":driver.isEmpty()?"Belum ditugaskan":driver),12,MUTED,false));
         String cook=s(o,"cook_minutes","estimated_cook_minutes");
         try{if(Integer.parseInt(cook)>0)info.addView(tv("Waktu persiapan: "+cook+" menit",12,MUTED,false));}catch(Exception ignored){}
         info.setVisibility(View.GONE);
