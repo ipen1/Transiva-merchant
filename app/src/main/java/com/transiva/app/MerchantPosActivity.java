@@ -4,6 +4,10 @@ import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.res.ColorStateList;
 import android.graphics.BitmapFactory;
+import android.media.AudioAttributes;
+import android.media.AudioManager;
+import android.media.SoundPool;
+import android.media.ToneGenerator;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
@@ -64,7 +68,10 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
     private JSONObject recentReceipt;
     @Override public String posGrant(){return grant;}
     private MerchantSmartScanner cameraScanner;
-    private android.media.ToneGenerator scanTone;
+    private SoundPool scanSoundPool;
+    private int scanBeep;
+    private boolean scanBeepReady;
+    private ToneGenerator scanTone;
     private String scanMode="";
     private final MerchantPosCamera scanCamera=new MerchantPosCamera();
     private boolean foreground;
@@ -149,6 +156,10 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
     @Override protected void onPause(){foreground=false;if(cameraScanner!=null)cameraScanner.stop();externalCode.setLength(0);super.onPause();}
     @Override protected void onDestroy() {
         if(cameraScanner!=null)cameraScanner.dispose();
+        if(scanSoundPool!=null){
+            scanSoundPool.release();
+            scanSoundPool=null;
+        }
         if(scanTone!=null)scanTone.release();
         grantTimer.removeCallbacks(expirePin);printers.close();worker.shutdown();super.onDestroy();
     }
@@ -628,10 +639,14 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         return product.isNull("stock")?"Stok tidak dilacak":"Stok "+product.optLong("stock");
     }
     private void add(String id,int delta) {
+        add(id,delta,false);
+    }
+    private void add(String id,int delta,boolean fromScanner) {
         if(!cart.change(id,delta,quantity->canSell(product(book,id),quantity))){
             toast("Stok tidak mencukupi atau menu nonaktif.");
             return;
         }
+        if(fromScanner)scanSound();
         if (saleResults==null || checkoutBar==null) {render();return;}
         if(scanMode.isEmpty())fillSale(saleResults);else fillScanned(saleResults);
         int footerPosition=body.indexOfChild(checkoutBar);
@@ -1478,6 +1493,7 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
 
     private void scan() {
         if(!"sale".equals(screen)){MerchantPosScanActivity.launch(this);return;}
+        prepareScanSound();
         new AlertDialog.Builder(this).setTitle("Pilih scanner").setItems(new String[]{"Kamera perangkat ini","Scanner eksternal · USB / Bluetooth HID"},(dialog,which)->{
             if(which==0&&checkSelfPermission(android.Manifest.permission.CAMERA)!=android.content.pm.PackageManager.PERMISSION_GRANTED){
                 requestPermissions(new String[]{android.Manifest.permission.CAMERA},731);return;
@@ -1556,13 +1572,38 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         }
         return super.dispatchKeyEvent(event);
     }
-    private void scanSound(){
-        try{
-            if(scanTone==null)scanTone=new android.media.ToneGenerator(android.media.AudioManager.STREAM_MUSIC,55);
-            scanTone.startTone(android.media.ToneGenerator.TONE_PROP_BEEP,85);
-        }catch(RuntimeException ignored){}
+    private void prepareScanSound() {
+        if (scanSoundPool != null) return;
+        try {
+            AudioAttributes attributes = new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build();
+            scanSoundPool = new SoundPool.Builder().setMaxStreams(1)
+                    .setAudioAttributes(attributes).build();
+            scanSoundPool.setOnLoadCompleteListener((pool, sample, status) -> {
+                if (pool == scanSoundPool && sample == scanBeep) scanBeepReady = status == 0;
+            });
+            scanBeep = scanSoundPool.load(this, R.raw.pos_scan_beep, 1);
+        } catch (RuntimeException error) {
+            if (scanSoundPool != null) scanSoundPool.release();
+            scanSoundPool = null;
+            scanBeepReady = false;
+        }
     }
-    private void scanResult(String value,boolean notify) {
+
+    private void scanSound() {
+        try {
+            if (scanBeepReady && scanSoundPool != null
+                    && scanSoundPool.play(scanBeep, .9f, .9f, 1, 0, 1f) != 0) return;
+        } catch (RuntimeException ignored) {}
+        try {
+            if (scanTone == null) scanTone = new ToneGenerator(AudioManager.STREAM_MUSIC, 75);
+            scanTone.startTone(ToneGenerator.TONE_PROP_BEEP, 70);
+        } catch (RuntimeException ignored) {}
+    }
+
+    private void scanResult(String value,boolean fromScanner) {
         if ("products".equals(screen)&&book!=null&&!busy&&pending==null){
             String code=value.trim();
             if(code.isEmpty()||code.length()>80){toast("Barcode tidak valid.");return;}
@@ -1574,11 +1615,10 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         }
         if (!"sale".equals(screen)||book==null||busy||pending!=null) return;
         for (JSONObject product:productsList()) if (!value.isEmpty()&&value.equals(product.optString("barcode"))) {
-            String id=product.optString("id");
-            if(canSell(product,cart.quantity(id)+1)&&!scanMode.isEmpty())scanSound();
-            add(id,1);return;
+            add(product.optString("id"),1,fromScanner);
+            return;
         }
-        if (notify) toast("Barcode belum terdaftar.");
+        if (fromScanner) toast("Barcode belum terdaftar.");
     }
     private String[] headings(String kind) {
         return "products".equals(kind)?new String[]{"nama","barcode","harga","stok","pajak","modal_per_pcs","isi_pack","total_modal_stok"}
