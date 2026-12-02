@@ -105,6 +105,7 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
     private final StringBuilder externalCode=new StringBuilder();
     private String saleFilter="Semua";
     private boolean csvExpanded;
+    private int productCategoryFilter = -1;
     private Intent deferredProduct, deferredCheckout;
     private final MerchantPosPrinters printers=new MerchantPosPrinters(this);
     private String deferredBarcode;
@@ -137,6 +138,7 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
             return insets;
         });
         MerchantWindowInsets.requestWhenAttached(shell);
+        if(state!=null) productCategoryFilter=state.getInt("pos_product_category",-1);
         pendingStore=new MerchantPosPending(this,sessionManager.getUserId(),username(),isStaff());
         offlineStore=new MerchantPosPending(this,sessionManager.getUserId(),username(),isStaff(),"pos-offline-");
         try{
@@ -179,6 +181,7 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         state.putString("pos_screen",screen);state.putString("pos_receipt",receipt);
         state.putString("pos_query",query);state.putString("pos_filter",saleFilter);
         state.putString("pos_scan_mode",scanMode);
+        state.putInt("pos_product_category",productCategoryFilter);
         state.putBoolean("pos_front_camera",cameraSelection.front);
         if (cart.items().size()<=300) {
             Bundle savedCart=new Bundle();
@@ -1057,7 +1060,7 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         for (JSONObject row:saleProducts()) {
             String id=row.optString("id");boolean linked=id.startsWith("menu:");
             if (("Menu Merchant".equals(saleFilter)&&!linked)||("Produk Kasir".equals(saleFilter)&&linked)) continue;
-            String metadata=(label(row,"")+" "+row.optString("barcode")+" "+row.optString("category")).toLowerCase(Locale.ROOT);
+            String metadata=(label(row,"")+" "+row.optString("barcode")+" "+row.optString("category")+" "+MerchantPosCategory.label(row)).toLowerCase(Locale.ROOT);
             if (!metadata.contains(filter) || (linked&&(row.optBoolean("requiresTopping")||"Wajib pilih topping".equals(row.optString("reason"))))) continue;
             if (++count>catalogLimit) {
                 place(results,action("Tampilkan lebih banyak",0,()->{catalogLimit+=50;fillSale(results);},false),6);break;
@@ -1252,7 +1255,7 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
     private JSONArray stripOfflineProducts(JSONArray source) throws Exception{
         JSONArray clean=new JSONArray();
         String[] keys={"id","name","price","stock","barcode","category","tax","posDiscount","reason",
-                "saleMeasure","packSize","packPrice","caseSize","casePrice","requiresTopping"};
+                "saleMeasure","packSize","packPrice","caseSize","casePrice","requiresTopping","transivaCategory"};
         for(JSONObject row:rows(source)){
             JSONObject copy=new JSONObject();
             for(String key:keys)if(row.has(key))copy.put(key,row.opt(key));
@@ -1960,15 +1963,17 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
             place(content,shortcuts,6);
         }
         place(content,action("Scan barcode produk",R.drawable.ic_merchant_search,this::scan,true),8);
+        String activeCategory=productCategoryFilter<0?"Semua kategori":MerchantPosCategory.LABELS[productCategoryFilter];
+        place(content,action(activeCategory+"  ▾",0,this::chooseProductCategory,false),6);
         LinearLayout merchant=card(), header=horizontal(), info=vertical();
         info.addView(text("Menu Merchant",17,INK,true));place(info,text("Sinkron dari Merchant",12,0xff43526a,false),3);
         weight(header,info,0);
         header.addView(action("Segarkan",R.drawable.ic_merchant_refresh,()->load(false),Color.WHITE,ACCENT,ACCENT,44));
         merchant.addView(header);
         addProductRows(merchant,rows(catalog),true);
-        place(content,merchant,8);
+        if(productCategoryFilter<0||productCategoryFilter==1) place(content,merchant,8);
         LinearLayout local=card(), localHeader=horizontal();
-        weight(localHeader,text("Produk khusus Kasir",17,INK,true),0);
+        weight(localHeader,text("Produk Kasir & TransShop",17,INK,true),0);
         localHeader.addView(action("Tambah",R.drawable.ic_merchant_plus,()->openProduct(null),true));
         local.addView(localHeader);
         place(local,action(csvExpanded?"Kelola CSV  ⌃":"Kelola CSV  ⌄",glyph("sale"),()->{csvExpanded=!csvExpanded;render();},
@@ -1984,7 +1989,24 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
             if(unit!=null){stockCost+=MerchantPosCost.valuation(unit,row.optLong("stock"));costCount++;}
         }
         if(costCount>0)place(local,text("Total modal stok tercatat · "+rup(stockCost),13,INK,true),6);
-        addProductRows(local,rows(array(book,"products")),false);place(content,local,9);
+        List<JSONObject> filtered=new ArrayList<>();
+        for(JSONObject row:rows(array(book,"products"))){
+            if(productCategoryFilter<0||MerchantPosCategory.CODES[productCategoryFilter].equals(MerchantPosCategory.code(row)))
+                filtered.add(row);
+        }
+        addProductRows(local,filtered,false);place(content,local,9);
+    }
+    private void chooseProductCategory() {
+        String[] choices=new String[MerchantPosCategory.LABELS.length+1];
+        choices[0]="Semua kategori";
+        System.arraycopy(MerchantPosCategory.LABELS,0,choices,1,MerchantPosCategory.LABELS.length);
+        new AlertDialog.Builder(this).setTitle("Kategori produk")
+                .setSingleChoiceItems(choices,productCategoryFilter+1,(dialog,index)->{
+                    productCategoryFilter=index-1;
+                    catalogLimit=50;
+                    dialog.dismiss();
+                    render();
+                }).setNegativeButton("Tutup",null).show();
     }
     private void exportProducts() {
         List<String[]> data=new ArrayList<>();
@@ -2002,7 +2024,7 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         parent.addView(line,params);
     }
     private void addProductRows(LinearLayout group,List<JSONObject> records,boolean linked) {
-        if (records.isEmpty()) place(group,text(linked?"Belum ada menu Merchant.":"Belum ada produk khusus Kasir.",13,INK,false),8);
+        if (records.isEmpty()) place(group,text(linked?"Belum ada menu Merchant.":"Belum ada produk di kategori ini.",13,INK,false),8);
         int count=0;
         for (JSONObject product:records) {
             if (++count>catalogLimit) {
@@ -2046,6 +2068,12 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         }
         if(product.optDouble("posDiscount",0)>0)
             place(details,text("Diskon Kasir "+NumberFormat.getNumberInstance(new Locale("id","ID")).format(product.optDouble("posDiscount"))+"%",12,ACCENT,true),3);
+        if (manage) {
+            String category=MerchantPosCategory.label(product);
+            if(linked) category+=" · TransFood";
+            else if(product.optBoolean("publishTransShop")) category+=" · Tayang di TransShop";
+            place(details,text(category,12,ACCENT,true),4);
+        }
         if (manage&&!linked) {
             java.math.BigDecimal unit=MerchantPosCost.unit(product);
             int packUnits=product.optInt("packSize",1);
@@ -2066,7 +2094,8 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
     private void openProduct(JSONObject product) {
         Intent intent=new Intent(this,MerchantPosProductActivity.class)
                 .putExtra(MerchantPosProductActivity.PRODUCT,product==null?"{}":product.toString())
-                .putExtra(MerchantPosProductActivity.OUTLET,outlet).putExtra("outlet_name",outletName()).putExtra("revision",revision);
+                .putExtra(MerchantPosProductActivity.OUTLET,outlet).putExtra("outlet_name",outletName()).putExtra("revision",revision)
+                .putExtra("pos_owner",!isStaff());
         startActivityForResult(intent,PRODUCT_EDITOR);
     }
     private void receiveProduct(Intent data) {

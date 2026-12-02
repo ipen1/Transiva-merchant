@@ -28,7 +28,8 @@ public final class MerchantPosProductActivity extends MerchantBaseActivity {
     private TextView stockPreview;
     private Spinner stockUnit, purchaseUnit;
     private JSONObject baseProduct;
-    private Switch expiryEnabled;
+    private Switch expiryEnabled, publish;
+    private Spinner category;
     private Button expiryDate;
     private String expiry="";
     private ImageView preview;
@@ -48,6 +49,7 @@ public final class MerchantPosProductActivity extends MerchantBaseActivity {
         try { original=new JSONObject(getIntent().getStringExtra(PRODUCT)); }
         catch(Exception ignored) {original=new JSONObject();}
         baseProduct=original;
+        boolean weighed="kg".equals(original.optString("saleMeasure"));
         outlet=getIntent().getStringExtra(OUTLET);
         id=original.optString("id",UUID.randomUUID().toString());
         LinearLayout form=new LinearLayout(this);
@@ -81,12 +83,43 @@ public final class MerchantPosProductActivity extends MerchantBaseActivity {
         details.setBackground(round(MerchantAppSettings.isDarkMode(this)?0xff17263a:android.graphics.Color.WHITE,dp(12)));
         LinearLayout.LayoutParams detailParams=new LinearLayout.LayoutParams(-1,-2);detailParams.topMargin=dp(9);form.addView(details,detailParams);
         name=field(details,"Nama produk",original.optString("name"),InputType.TYPE_CLASS_TEXT,120);
+        details.addView(sub("Kategori produk"));
+        category=new Spinner(this);
+        category.setMinimumHeight(dp(48));
+        ArrayAdapter<String> categories=new ArrayAdapter<>(this,android.R.layout.simple_spinner_item,MerchantPosCategory.LABELS);
+        categories.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        category.setAdapter(categories);
+        category.setSelection(state==null?MerchantPosCategory.index(MerchantPosCategory.code(original)):
+                state.getInt("category",0));
+        boolean owner=getIntent().getBooleanExtra("pos_owner",false);
+        category.setEnabled(owner||!original.optBoolean("publishTransShop"));
+        details.addView(category,new LinearLayout.LayoutParams(-1,-2));
+        publish=new Switch(this);
+        publish.setText("Tayangkan di TransShop");
+        publish.setMinimumHeight(dp(48));
+        publish.setChecked(state==null?original.optBoolean("publishTransShop"):state.getBoolean("publish_transshop"));
+        details.addView(publish);
+        TextView categoryHint=sub("");
+        details.addView(categoryHint);
+        Runnable updateCategory=()->{
+            int selection=category.getSelectedItemPosition();
+            boolean food=selection==1;
+            boolean canPublish=selection>=2&&!weighed;
+            publish.setVisibility(canPublish&&owner?View.VISIBLE:View.GONE);
+            categoryHint.setText(food?"Untuk berjualan online di TransFood, tambahkan melalui Menu Merchant.":
+                    canPublish?"Produk yang ditayangkan muncul setelah outlet terverifikasi, buka, dan memiliki stok.":
+                    selection>0?"Pilih satuan pcs untuk menayangkan barang di TransShop.":"Pilih kategori untuk mengelompokkan produk.");
+        };
+        category.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener(){
+            @Override public void onItemSelected(AdapterView<?> parent,View view,int position,long rowId){updateCategory.run();}
+            @Override public void onNothingSelected(AdapterView<?> parent){updateCategory.run();}
+        });
+        updateCategory.run();
         details.addView(sub("Barcode (opsional)"));
         LinearLayout barcodeRow=new LinearLayout(this);barcodeRow.setGravity(Gravity.CENTER_VERTICAL);
         barcode=entry("Barcode",original.optString("barcode"),InputType.TYPE_CLASS_TEXT,80);
         barcodeRow.addView(barcode,new LinearLayout.LayoutParams(0,-2,1));
         Button scan=outlineBtn("Scan");scan.setOnClickListener(v->MerchantPosScanActivity.launch(this));barcodeRow.addView(scan,new LinearLayout.LayoutParams(dp(80),-2));details.addView(barcodeRow);
-        boolean weighed="kg".equals(original.optString("saleMeasure"));
         price=field(details,weighed?"Harga jual per kg (Rp)":"Harga jual (Rp)",original.optString("price"),InputType.TYPE_CLASS_NUMBER,14);
         LinearLayout amounts=new LinearLayout(this), stockColumn=column(), taxColumn=column();
         amounts.addView(stockColumn,new LinearLayout.LayoutParams(0,-2,1));
@@ -198,6 +231,8 @@ public final class MerchantPosProductActivity extends MerchantBaseActivity {
         state.putString("discount",value(discount));state.putString("expiry",expiry);state.putBoolean("expiry_enabled",expiryEnabled.isChecked());
         state.putString("pack_size",value(packSize));state.putString("packs",value(packs));state.putString("cost",value(cost));
         state.putInt("stock_unit",stockUnit.getSelectedItemPosition());state.putInt("purchase_unit",purchaseUnit.getSelectedItemPosition());
+        state.putInt("category",category.getSelectedItemPosition());
+        state.putBoolean("publish_transshop",publish.isChecked());
         state.putString("photo",photo);super.onSaveInstanceState(state);
     }
     private void submit() {
@@ -221,6 +256,10 @@ public final class MerchantPosProductActivity extends MerchantBaseActivity {
             java.math.BigDecimal unit=incoming==0?newCost:MerchantPosCost.average(previous,quantity,newCost,incoming);
             JSONObject data=new JSONObject().put("id",id).put("name",label).put("price",selling)
                     .put("stock",quantity+incoming).put("packSize",size).put("unitCost",unit==null?JSONObject.NULL:unit.toPlainString()).put("tax",Math.round(rate*100)/100.0).put("barcode",value(barcode)).put("photo",photo).put("expiresOn",expiryEnabled.isChecked()?expiry:"").put("posDiscount",Math.round(promo*100)/100.0);
+            int selection=Math.max(0,category.getSelectedItemPosition());
+            data.put("transivaCategory",MerchantPosCategory.CODES[selection]);
+            if(getIntent().getBooleanExtra("pos_owner",false))
+                data.put("publishTransShop",publish.getVisibility()==View.VISIBLE&&publish.isChecked());
             setResult(RESULT_OK,new Intent().putExtra(PRODUCT,data.toString()).putExtra(OUTLET,outlet).putExtra("revision",getIntent().getIntExtra("revision",-1)));finish();
         } catch(Exception error){toast("Periksa harga, stok, dan pajak (0–100%).");}
     }
