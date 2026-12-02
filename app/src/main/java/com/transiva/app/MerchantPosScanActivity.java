@@ -22,12 +22,13 @@ import com.google.zxing.integration.android.IntentIntegrator;
 public final class MerchantPosScanActivity extends Activity {
     private static final int CAMERA_PERMISSION = 1;
     private MerchantSmartScanner scanner;
-    private boolean torchOn;
+    private final MerchantSmartScanner.Selection cameraSelection = new MerchantSmartScanner.Selection();
     private boolean returning;
     private boolean resumed;
 
     @Override protected void onCreate(Bundle savedState) {
         super.onCreate(savedState);
+        if (savedState != null) cameraSelection.front = savedState.getBoolean("front_camera");
         MerchantWindowInsets.enable(getWindow(), false);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -45,17 +46,12 @@ public final class MerchantPosScanActivity extends Activity {
 
         TextView title = label("Scan barcode produk", 17);
         controls.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
-        if (MerchantPosCamera.hasFlash(this)) {
-            controls.addView(MerchantPosCamera.flashButton(this, () -> torchOn, on -> {
-                torchOn = on;
-                scanner.setTorch(on);
-            }));
-        }
         root.addView(controls);
 
         TextView status = label("Menyiapkan kamera…", 14);
         status.setPadding(dp(6), dp(8), dp(6), dp(8));
-        scanner = new MerchantSmartScanner(this, this::returnBarcode, status::setText);
+        scanner = new MerchantSmartScanner(this, cameraSelection, this::returnBarcode, status::setText);
+        root.addView(scanner.cameraControls(false), new LinearLayout.LayoutParams(-1, -2));
         root.addView(scanner, new LinearLayout.LayoutParams(-1, 0, 1));
         root.addView(status);
         setContentView(root);
@@ -63,6 +59,11 @@ public final class MerchantPosScanActivity extends Activity {
         if (savedState == null && checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.CAMERA}, CAMERA_PERMISSION);
         }
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        state.putBoolean("front_camera", cameraSelection.front);
+        super.onSaveInstanceState(state);
     }
 
     @Override protected void onResume() {

@@ -1,13 +1,18 @@
 package com.transiva.app;
 
 import android.content.Context;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.graphics.Matrix;
 import android.graphics.Rect;
 import android.os.SystemClock;
 import android.util.Size;
 import android.view.View;
+import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.LinearLayout;
 
 import androidx.camera.core.Camera;
 import androidx.camera.core.CameraSelector;
@@ -54,7 +59,14 @@ final class MerchantSmartScanner extends FrameLayout implements LifecycleOwner {
     private Camera camera;
     private boolean running;
     private boolean disposed;
-    private boolean torch;
+    private final Selection selection;
+    private boolean frontAvailable, backAvailable, flashAvailable, binding;
+    private Button flipButton, flashButton;
+
+    static final class Selection {
+        boolean front;
+        boolean torch;
+    }
     private int session;
     private long lastFocus, lastZoom, lastCandidate;
     private MerchantBarcodeReader.Region previousCandidate;
@@ -62,8 +74,9 @@ final class MerchantSmartScanner extends FrameLayout implements LifecycleOwner {
     private byte[] luminance;
     private long lastFrame;
 
-    MerchantSmartScanner(Context context, Consumer<String> result, Consumer<String> status) {
+    MerchantSmartScanner(Context context, Selection selection, Consumer<String> result, Consumer<String> status) {
         super(context);
+        this.selection = selection;
         this.result = result;
         this.status = status;
         main = ContextCompat.getMainExecutor(context);
@@ -84,6 +97,72 @@ final class MerchantSmartScanner extends FrameLayout implements LifecycleOwner {
         });
     }
 
+    LinearLayout cameraControls(boolean stacked) {
+        LinearLayout controls = new LinearLayout(getContext());
+        controls.setOrientation(stacked ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+        flipButton = controlButton("Balik Kamera", this::flipCamera);
+        flashButton = controlButton("Nyalakan flash", () -> {
+            if (camera == null || !camera.getCameraInfo().hasFlashUnit()) return;
+            selection.torch = !selection.torch;
+            applyTorch();
+            updateControls();
+        });
+        for (Button button : new Button[]{flipButton, flashButton}) {
+            LinearLayout.LayoutParams params = stacked
+                    ? new LinearLayout.LayoutParams(-1, -2)
+                    : new LinearLayout.LayoutParams(0, -2, 1f);
+            if (stacked) params.topMargin = dp(4);
+            else if (button == flashButton) params.setMarginStart(dp(6));
+            controls.addView(button, params);
+        }
+        updateControls();
+        return controls;
+    }
+
+    private Button controlButton(String text, Runnable action) {
+        Button button = new Button(getContext());
+        button.setAllCaps(false);
+        button.setText(text);
+        button.setTextSize(13);
+        button.setTextColor(0xff08488e);
+        button.setMinimumHeight(dp(48));
+        button.setMinHeight(dp(48));
+        button.setMinWidth(0);
+        button.setPadding(dp(8), dp(5), dp(8), dp(5));
+        GradientDrawable background = new GradientDrawable();
+        background.setColor(0xffe8f2ff);
+        background.setCornerRadius(dp(9));
+        background.setStroke(dp(1), 0xff79a8df);
+        button.setBackground(new RippleDrawable(ColorStateList.valueOf(0x2672a6fc), background, null));
+        button.setOnClickListener(view -> action.run());
+        return button;
+    }
+
+    private int dp(int value) {
+        return Math.round(value * getResources().getDisplayMetrics().density);
+    }
+
+    private void updateControls() {
+        if (flipButton != null) {
+            flipButton.setVisibility(frontAvailable && backAvailable ? VISIBLE : GONE);
+            flipButton.setEnabled(running && !binding);
+            flipButton.setContentDescription(selection.front ? "Balik ke kamera belakang" : "Balik ke kamera depan");
+        }
+        if (flashButton != null) {
+            flashButton.setVisibility(flashAvailable ? VISIBLE : GONE);
+            flashButton.setEnabled(running && !binding && camera != null && flashAvailable);
+            flashButton.setText(selection.torch ? "Matikan flash" : "Nyalakan flash");
+        }
+    }
+
+    private void flipCamera() {
+        if (!running || binding || !frontAvailable || !backAvailable) return;
+        selection.front = !selection.front;
+        selection.torch = false;
+        releaseUseCases();
+        startWhenReady();
+    }
+
     @Override public Lifecycle getLifecycle() { return lifecycle; }
 
     void start() {
@@ -96,6 +175,8 @@ final class MerchantSmartScanner extends FrameLayout implements LifecycleOwner {
     private void startWhenReady() {
         if (preview.getViewPort() == null) return;
         int token = ++session;
+        binding = true;
+        updateControls();
         status.accept("Menyiapkan kamera…");
         try {
             ListenableFuture<ProcessCameraProvider> future = ProcessCameraProvider.getInstance(getContext());
@@ -119,8 +200,18 @@ final class MerchantSmartScanner extends FrameLayout implements LifecycleOwner {
     private void bind(int token) throws Exception {
         ViewPort viewport = preview.getViewPort();
         if (viewport == null) return;
-        CameraSelector selector = provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)
-                ? CameraSelector.DEFAULT_BACK_CAMERA : CameraSelector.DEFAULT_FRONT_CAMERA;
+        backAvailable = provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA);
+        frontAvailable = provider.hasCamera(CameraSelector.DEFAULT_FRONT_CAMERA);
+        if (!backAvailable && !frontAvailable) {
+            failed();
+            return;
+        }
+        if (selection.front ? !frontAvailable : !backAvailable) {
+            selection.front = frontAvailable;
+            selection.torch = false;
+        }
+        CameraSelector selector = selection.front
+                ? CameraSelector.DEFAULT_FRONT_CAMERA : CameraSelector.DEFAULT_BACK_CAMERA;
         ResolutionSelector resolution = new ResolutionSelector.Builder()
                 .setResolutionStrategy(new ResolutionStrategy(new Size(1280, 960),
                         ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER))
@@ -139,11 +230,16 @@ final class MerchantSmartScanner extends FrameLayout implements LifecycleOwner {
                 status.accept("Kamera sedang tidak siap. Coba buka ulang scanner.");
             }
         });
-        setTorch(torch);
-        status.accept("Mencari barcode…");
+        binding = false;
+        flashAvailable = camera.getCameraInfo().hasFlashUnit();
+        if (!flashAvailable) selection.torch = false;
+        applyTorch();
+        updateControls();
+        status.accept(selection.front ? "Kamera depan · Mencari barcode…" : "Kamera belakang · Mencari barcode…");
     }
 
     private void failed() {
+        flashAvailable = false;
         releaseUseCases();
         status.accept("Kamera tidak tersedia. Coba buka ulang scanner.");
     }
@@ -253,9 +349,9 @@ final class MerchantSmartScanner extends FrameLayout implements LifecycleOwner {
         }
     }
 
-    void setTorch(boolean enabled) {
-        torch = enabled;
-        if (camera != null && camera.getCameraInfo().hasFlashUnit()) camera.getCameraControl().enableTorch(enabled);
+    private void applyTorch() {
+        if (camera != null && camera.getCameraInfo().hasFlashUnit())
+            camera.getCameraControl().enableTorch(selection.torch);
     }
 
     void stop() {
@@ -268,8 +364,13 @@ final class MerchantSmartScanner extends FrameLayout implements LifecycleOwner {
     private void releaseUseCases() {
         session++;
         removeCallbacks(resetZoom);
-        if (camera != null) camera.getCameraInfo().getCameraState().removeObservers(this);
+        if (camera != null) {
+            camera.getCameraInfo().getCameraState().removeObservers(this);
+            if (camera.getCameraInfo().hasFlashUnit()) camera.getCameraControl().enableTorch(false);
+        }
         camera = null;
+        binding = false;
+        updateControls();
         if (analysis != null) analysis.clearAnalyzer();
         if (provider != null && stream != null && analysis != null) provider.unbind(stream, analysis);
         stream = null;

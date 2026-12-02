@@ -67,7 +67,7 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
     private int cashierHistoryLimit=8;
     private Runnable afterSave;
     private MerchantPosPending pendingStore;
-    private boolean torchRequested;
+    private final MerchantSmartScanner.Selection cameraSelection=new MerchantSmartScanner.Selection();
     private String outlet="", screen="home", receipt="", query="", importKind="", exportText="";
     private int revision, historyLimit=50, catalogLimit=50;
     private boolean busy;
@@ -109,6 +109,8 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
             outlet=state.getString("pos_outlet","");
             screen=state.getString("pos_screen","home");receipt=state.getString("pos_receipt","");
             query=state.getString("pos_query","");saleFilter=state.getString("pos_filter","Semua");
+            scanMode=state.getString("pos_scan_mode","");
+            cameraSelection.front=state.getBoolean("pos_front_camera");
             Bundle savedCart=state.getBundle("pos_cart");
             if (savedCart!=null) for (String id:savedCart.keySet()) cart.change(id,savedCart.getInt(id),qty->true);
             exportText=state.getString("pos_export","");
@@ -160,6 +162,8 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         state.putString("pos_outlet",outlet);
         state.putString("pos_screen",screen);state.putString("pos_receipt",receipt);
         state.putString("pos_query",query);state.putString("pos_filter",saleFilter);
+        state.putString("pos_scan_mode",scanMode);
+        state.putBoolean("pos_front_camera",cameraSelection.front);
         if (cart.items().size()<=300) {
             Bundle savedCart=new Bundle();
             for (Map.Entry<String,Integer> entry:cart.items().entrySet()) savedCart.putInt(entry.getKey(),entry.getValue());
@@ -493,7 +497,7 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
     private void render() {
         if(cameraScanner!=null){cameraScanner.dispose();cameraScanner=null;}
         shell.removeAllViews();overlay=null;checkoutBar=null;saleResults=null;
-        if(!"sale".equals(screen)){scanMode="";torchRequested=false;}
+        if(!"sale".equals(screen)){scanMode="";cameraSelection.torch=false;}
         body=vertical();
         int max=dp(600);
         FrameLayout.LayoutParams frame=new FrameLayout.LayoutParams(Math.min(shell.getWidth()>0?shell.getWidth()-shell.getPaddingLeft()-shell.getPaddingRight():dp(screenWidthDp()),max),-1,Gravity.CENTER_HORIZONTAL);
@@ -1826,7 +1830,7 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
             if(which==0&&checkSelfPermission(android.Manifest.permission.CAMERA)!=android.content.pm.PackageManager.PERMISSION_GRANTED){
                 requestPermissions(new String[]{android.Manifest.permission.CAMERA},731);return;
             }
-            scanMode=which==0?"camera":"external";torchRequested=false;scanCamera.reset();externalCode.setLength(0);render();
+            scanMode=which==0?"camera":"external";cameraSelection.torch=false;scanCamera.reset();externalCode.setLength(0);render();
         }).show();
     }
     private void scanSale(){
@@ -1835,27 +1839,21 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         TextView scanStatus=text("camera".equals(scanMode)?"Mencari barcode…":"Gunakan scanner USB OTG atau Bluetooth yang terhubung sebagai keyboard.",12,INK,false);
         place(details,scanStatus,4);
         place(details,action("Ganti mode",0,this::scan,false),5);
-        place(details,action("Kembali ke katalog",0,()->{scanMode="";torchRequested=false;render();},false),5);
+        place(details,action("Kembali ke katalog",0,()->{scanMode="";cameraSelection.torch=false;render();},false),5);
         if("external".equals(scanMode))place(details,action("Pengaturan Bluetooth",0,()->{
             try{startActivity(new Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS));}
             catch(android.content.ActivityNotFoundException error){toast("Buka Pengaturan Bluetooth Android.");}
         },false),5);
         weight(row,details,0);
         if("camera".equals(scanMode)){
-            if(MerchantPosCamera.hasFlash(this))
-                place(details,MerchantPosCamera.flashButton(this,()->torchRequested,on->{
-                    if(cameraScanner==null)return;
-                    torchRequested=on;
-                    cameraScanner.setTorch(on);
-                }),5);
             if(checkSelfPermission(android.Manifest.permission.CAMERA)!=android.content.pm.PackageManager.PERMISSION_GRANTED){
                 scanMode="";sale();return;
             }
-            cameraScanner=new MerchantSmartScanner(this,value->{
+            cameraScanner=new MerchantSmartScanner(this,cameraSelection,value->{
                 if(!foreground||busy||pending!=null||!"camera".equals(scanMode))return;
                 if(scanCamera.accepts(value,android.os.SystemClock.elapsedRealtime()))scanResult(value,true);
             },scanStatus::setText);
-            cameraScanner.setTorch(torchRequested);
+            place(details,cameraScanner.cameraControls(true),4);
             int previewWidth=dp(screenWidthDp()<360?120:160);
             row.addView(cameraScanner,new LinearLayout.LayoutParams(previewWidth,previewWidth*3/4));
         }
