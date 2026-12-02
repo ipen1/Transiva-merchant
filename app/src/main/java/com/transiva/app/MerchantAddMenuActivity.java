@@ -33,7 +33,9 @@ public class MerchantAddMenuActivity extends MerchantBaseActivity {
             {"🍰", "Roti & Dessert", "Roti, donat, cake, martabak manis, dessert."},
             {"🍗", "Fast Food", "Burger, pizza, fried chicken, kebab."},
             {"🍜", "Mie & Bakso", "Mie ayam, mie goreng, bakso, ramen."},
-            {"☕", "Kopi & Kafe", "Coffee shop, cafe, pastry."}
+            {"☕", "Kopi & Kafe", "Coffee shop, cafe, pastry."},
+            {"🍲", "Khas Daerah", "Rendang, coto, tinutuan, dan kuliner daerah."},
+            {"🐟", "Ikan & Seafood", "Ikan bakar, udang, cumi, dan hidangan laut."}
     };
 
     private LinearLayout root;
@@ -536,7 +538,7 @@ public class MerchantAddMenuActivity extends MerchantBaseActivity {
         final Uri source = imageUri;
         if (!MerchantTaskExecutor.execute(() -> {
             try {
-                PreparedImage result = prepareAiResizeToWebp(source, "menu", 900, 150 * 1024L, 110 * 1024L);
+                PreparedImage result = prepareAiResizeToWebp(source, "menu", 1080, 150 * 1024L, 150 * 1024L);
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) return;
                     preparedMenuImage = result;

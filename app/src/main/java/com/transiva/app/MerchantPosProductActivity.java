@@ -3,14 +3,12 @@ package com.transiva.app;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
-import android.graphics.Matrix;
 import android.net.Uri;
 import android.os.Bundle;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.*;
-import androidx.exifinterface.media.ExifInterface;
 import com.google.zxing.integration.android.IntentIntegrator;
 import org.json.JSONObject;
 import java.io.*;
@@ -21,6 +19,8 @@ import java.util.concurrent.Executors;
 public final class MerchantPosProductActivity extends MerchantBaseActivity {
     static final String PRODUCT="pos_product", OUTLET="pos_outlet";
     private static final int PHOTO=819, CAMERA=820, CAMERA_PERMISSION=821;
+    private static final int PHOTO_EDGE = 384;
+    private static final int MAX_JPEG = 40960;
     private static final String PREFIX="data:image/jpeg;base64,";
     private final ExecutorService images=Executors.newSingleThreadExecutor();
     private EditText name, barcode, price, stock, tax, discount;
@@ -36,6 +36,7 @@ public final class MerchantPosProductActivity extends MerchantBaseActivity {
     private Button save;
     private String photo="", id, outlet;
     private boolean loadingPhoto;
+    private File cameraOutput;
 
     @Override protected EditText input(String hint,int type) {
         EditText input=super.input(hint,type);
@@ -49,6 +50,9 @@ public final class MerchantPosProductActivity extends MerchantBaseActivity {
         try { original=new JSONObject(getIntent().getStringExtra(PRODUCT)); }
         catch(Exception ignored) {original=new JSONObject();}
         baseProduct=original;
+        String capture=state==null?null:state.getString("capture_file");
+        if (capture!=null && capture.matches("product_[A-Za-z0-9]+[.]jpg"))
+            cameraOutput=new File(new File(getCacheDir(),"pos_camera"),capture);
         boolean weighed="kg".equals(original.optString("saleMeasure"));
         outlet=getIntent().getStringExtra(OUTLET);
         id=original.optString("id",UUID.randomUUID().toString());
@@ -194,8 +198,21 @@ public final class MerchantPosProductActivity extends MerchantBaseActivity {
         if(checkSelfPermission(android.Manifest.permission.CAMERA)!=android.content.pm.PackageManager.PERMISSION_GRANTED){
             requestPermissions(new String[]{android.Manifest.permission.CAMERA},CAMERA_PERMISSION);return;
         }
-        try{startActivityForResult(new Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE),CAMERA);}
-        catch(android.content.ActivityNotFoundException failure){toast("Kamera Android tidak tersedia.");}
+        try {
+            File directory=new File(getCacheDir(),"pos_camera");
+            if(!directory.isDirectory()&&!directory.mkdirs()) throw new IOException("Cache kamera tidak tersedia");
+            cameraOutput=File.createTempFile("product_",".jpg",directory);
+            Uri uri=androidx.core.content.FileProvider.getUriForFile(this,getPackageName()+".posphotos",cameraOutput);
+            Intent intent=new Intent(android.provider.MediaStore.ACTION_IMAGE_CAPTURE)
+                    .putExtra(android.provider.MediaStore.EXTRA_OUTPUT,uri)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION|Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            intent.setClipData(android.content.ClipData.newRawUri("Foto produk",uri));
+            startActivityForResult(intent,CAMERA);
+        } catch (IOException|RuntimeException failure) {
+            if(cameraOutput!=null) cameraOutput.delete();
+            cameraOutput=null;
+            toast("Kamera Android belum dapat dibuka.");
+        }
     }
     @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] result){
         super.onRequestPermissionsResult(request,permissions,result);
@@ -233,6 +250,7 @@ public final class MerchantPosProductActivity extends MerchantBaseActivity {
         state.putInt("stock_unit",stockUnit.getSelectedItemPosition());state.putInt("purchase_unit",purchaseUnit.getSelectedItemPosition());
         state.putInt("category",category.getSelectedItemPosition());
         state.putBoolean("publish_transshop",publish.isChecked());
+        if(cameraOutput!=null) state.putString("capture_file",cameraOutput.getName());
         state.putString("photo",photo);super.onSaveInstanceState(state);
     }
     private void submit() {
@@ -267,22 +285,32 @@ public final class MerchantPosProductActivity extends MerchantBaseActivity {
         super.onActivityResult(code,result,data);
         com.google.zxing.integration.android.IntentResult scan=IntentIntegrator.parseActivityResult(code,result,data);
         if (scan!=null) {if (scan.getContents()!=null) barcode.setText(scan.getContents());return;}
-        if(code==CAMERA&&result==RESULT_OK&&data!=null){
-            Object image=data.getExtras()==null?null:data.getExtras().get("data");
-            if(image instanceof Bitmap) {
-                try{photo=encodeThumbnail((Bitmap)image,0,false);showPhoto();}
-                catch(IOException failure){toast("Foto kamera belum dapat disimpan.");}
-            }else toast("Kamera tidak mengembalikan foto.");
+        if (code==CAMERA) {
+            File captured=cameraOutput;
+            cameraOutput=null;
+            if (result==RESULT_OK && captured!=null && captured.length()>0) {
+                preparePhoto(Uri.fromFile(captured),captured);
+            } else {
+                if (captured!=null) captured.delete();
+                if (result==RESULT_OK) toast("Kamera tidak menyimpan foto.");
+            }
             return;
         }
-        if (code!=PHOTO||result!=RESULT_OK||data==null||data.getData()==null) return;
-        Uri uri=data.getData();loadingPhoto=true;save.setEnabled(false);
+        if (code==PHOTO && result==RESULT_OK && data!=null && data.getData()!=null)
+            preparePhoto(data.getData(),null);
+    }
+
+    private void preparePhoto(Uri uri,File captured) {
+        loadingPhoto=true;save.setEnabled(false);
         images.execute(()->{
             try {
                 String image=readPhoto(uri);
                 runOnUiThread(()->{if (!isDestroyed()&&!isFinishing()){photo=image;showPhoto();}});
             } catch(Exception failure){runOnUiThread(()->{if (!isDestroyed()) toast("Foto belum dapat dibaca.");});}
-            finally {runOnUiThread(()->{if (!isDestroyed()){loadingPhoto=false;save.setEnabled(true);}});}
+            finally {
+                if(captured!=null) captured.delete();
+                runOnUiThread(()->{if (!isDestroyed()){loadingPhoto=false;save.setEnabled(true);}});
+            }
         });
     }
     @Override protected void onDestroy(){images.shutdown();super.onDestroy();}
@@ -292,36 +320,41 @@ public final class MerchantPosProductActivity extends MerchantBaseActivity {
         else com.bumptech.glide.Glide.with(this).load(bytes).centerCrop().into(preview);
     }
     static byte[] photoBytes(String value) {
-        if (!value.startsWith(PREFIX)||value.length()>16410) return null;
-        try {return android.util.Base64.decode(value.substring(PREFIX.length()),android.util.Base64.NO_WRAP);}
+        if (!value.startsWith(PREFIX)||value.length()>PREFIX.length()+4*((MAX_JPEG+2)/3)) return null;
+        try {
+            byte[] bytes=android.util.Base64.decode(value.substring(PREFIX.length()),android.util.Base64.NO_WRAP);
+            return bytes.length<=MAX_JPEG?bytes:null;
+        }
         catch(IllegalArgumentException error) {return null;}
     }
     private String readPhoto(Uri uri) throws IOException {
         PreparedImage resized;
-        try {resized=prepareAiResizeToWebp(uri,"pos_photo",352,0,26000);}
+        try {resized=prepareAiResizeToWebp(uri,"pos_photo",768,0,160*1024);}
         catch(Exception error){throw new IOException("Optimasi foto gagal.",error);}
         if(resized==null)throw new IOException("Foto kosong.");
         File temporary=resized.transformed&&"file".equals(resized.uri.getScheme())?new File(resized.uri.getPath()):null;
         try(InputStream input=getContentResolver().openInputStream(resized.uri)){
             Bitmap image=BitmapFactory.decodeStream(input);
             if(image==null)throw new IOException("Foto tidak dapat dibaca.");
-            try{return encodeThumbnail(image,0,false);}finally{image.recycle();}
+            try{return encodePhoto(image);}finally{image.recycle();}
         }finally{if(temporary!=null)temporary.delete();}
     }
-    private String encodeThumbnail(Bitmap bitmap,int rotation,boolean flipped)throws IOException{
+    private String encodePhoto(Bitmap bitmap)throws IOException {
         int side=Math.min(bitmap.getWidth(),bitmap.getHeight());
-        Matrix transform=new Matrix();
-        float ratio=176f/side;transform.setScale(flipped?-ratio:ratio,ratio);transform.postRotate(rotation);
-        Bitmap thumbnail=Bitmap.createBitmap(bitmap,(bitmap.getWidth()-side)/2,(bitmap.getHeight()-side)/2,side,side,transform,true);
-        Bitmap opaque=Bitmap.createBitmap(thumbnail.getWidth(),thumbnail.getHeight(),Bitmap.Config.ARGB_8888);
-        android.graphics.Canvas canvas=new android.graphics.Canvas(opaque);canvas.drawColor(android.graphics.Color.WHITE);
-        canvas.drawBitmap(thumbnail,0,0,null);
+        Bitmap photo=Bitmap.createBitmap(PHOTO_EDGE,PHOTO_EDGE,Bitmap.Config.ARGB_8888);
+        android.graphics.Canvas canvas=new android.graphics.Canvas(photo);
+        canvas.drawColor(android.graphics.Color.WHITE);
+        int left=(bitmap.getWidth()-side)/2,top=(bitmap.getHeight()-side)/2;
+        canvas.drawBitmap(bitmap,new android.graphics.Rect(left,top,left+side,top+side),
+                new android.graphics.Rect(0,0,PHOTO_EDGE,PHOTO_EDGE),
+                new android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG));
         try(ByteArrayOutputStream out=new ByteArrayOutputStream()){
-            for(int quality=83;quality>=23;quality-=10){
-                out.reset();opaque.compress(Bitmap.CompressFormat.JPEG,quality,out);
-                if(out.size()<=12288) return PREFIX+android.util.Base64.encodeToString(out.toByteArray(),android.util.Base64.NO_WRAP);
+            for(int quality=90;quality>=42;quality-=6){
+                out.reset();
+                if(!photo.compress(Bitmap.CompressFormat.JPEG,quality,out)) break;
+                if(out.size()<=MAX_JPEG) return PREFIX+android.util.Base64.encodeToString(out.toByteArray(),android.util.Base64.NO_WRAP);
             }
-            throw new IOException();
-        }finally{opaque.recycle();if(thumbnail!=bitmap)thumbnail.recycle();}
+            throw new IOException("Foto produk terlalu kompleks.");
+        }finally{photo.recycle();}
     }
 }
