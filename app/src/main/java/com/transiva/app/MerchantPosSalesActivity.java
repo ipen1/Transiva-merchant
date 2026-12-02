@@ -23,6 +23,7 @@ public final class MerchantPosSalesActivity extends MerchantBaseActivity impleme
     private int days=1, shown=40;
     private JSONObject book;
     private Long nextBefore;
+    private JSONObject periodSummary;
     private int loadGeneration;
     private boolean loadingPage;
     private String grant="";
@@ -50,6 +51,7 @@ public final class MerchantPosSalesActivity extends MerchantBaseActivity impleme
     private void load(){
         book=null;
         nextBefore=null;
+        periodSummary=null;
         loadPage(null);
     }
 
@@ -67,6 +69,7 @@ public final class MerchantPosSalesActivity extends MerchantBaseActivity impleme
             try{
                 String url=BASE+"merchant_pos.php?outlet="+outlet+"&report=sales&paged=1&days="+period;
                 if(before!=null)url+="&before="+before;
+                else url+="&staff_key="+android.net.Uri.encode(filterKey)+"&staff_name="+android.net.Uri.encode(filterName==null?"":filterName);
                 JSONObject result=new JSONObject(get(url));
                 if(!result.optBoolean("success"))throw new java.io.IOException(result.optString("message"));
                 JSONArray locks=result.optJSONArray("locked_menus");
@@ -79,7 +82,10 @@ public final class MerchantPosSalesActivity extends MerchantBaseActivity impleme
                     try{
                         JSONObject page=result.optJSONObject("book");
                         if(page==null)page=new JSONObject();
-                        if(book==null)book=page;
+                        if(book==null){
+                            book=page;
+                            periodSummary=result.optJSONObject("summary");
+                        }
                         else for(String key:new String[]{"sales","payments"}){
                             JSONArray entries=page.optJSONArray(key);
                             if(entries==null)continue;
@@ -171,12 +177,23 @@ public final class MerchantPosSalesActivity extends MerchantBaseActivity impleme
         for(JSONObject sale:records("sales")){
             long time=sale.optLong("at");if(time<start||time>System.currentTimeMillis()||!matches(sale))continue;
             long amount=sale.optLong("total");String how=sale.optString("method");
+            if(sale.optLong("voidAt")>0){
+                if("all".equals(method)||method.equals(how))selected.add(sale);
+                continue;
+            }
             sums.merge(how,amount,Long::sum);total+=amount;
             paid+="debt".equals(how)?Math.min(amount,payments.getOrDefault(sale.optString("id"),0L)):amount;
             if(!sale.isNull("costOfGoods")&&!sale.isNull("grossProfit")){cost+=sale.optLong("costOfGoods");profit+=sale.optLong("grossProfit");known++;}
             if("all".equals(method)||method.equals(how))selected.add(sale);
         }
-        if(nextBefore!=null)body.addView(sub("Ringkasan sementara dari transaksi yang sudah dimuat."));
+        if(periodSummary!=null){
+            total=periodSummary.optLong("total");
+            paid=periodSummary.optLong("paid");
+            cost=periodSummary.optLong("cost");
+            profit=periodSummary.optLong("profit");
+            known=periodSummary.optLong("known");
+            for(String key:new String[]{"cash","qris","debt"})sums.put(key,periodSummary.optLong(key));
+        }else if(nextBefore!=null)body.addView(sub("Ringkasan sementara dari transaksi yang sudah dimuat."));
         metric("Total penjualan",money(total));metric("Sudah diterima dari penjualan ini",money(paid));
         metric("Sisa kasbon",money(total-paid));
         metric("Tunai",money(sums.getOrDefault("cash",0L)));metric("QRIS",money(sums.getOrDefault("qris",0L)));
@@ -193,7 +210,7 @@ public final class MerchantPosSalesActivity extends MerchantBaseActivity impleme
         csv.setOnClickListener(v->saveCsv(selected,payments));body.addView(csv);
         if(selected.isEmpty())body.addView(sub("Belum ada transaksi pada filter ini."));
         for(int i=0;i<Math.min(shown,selected.size());i++){
-            JSONObject sale=selected.get(i);Button detail=outlineBtn(date(sale.optLong("at"),"dd MMM · HH:mm")+" · "+money(sale.optLong("total"))+" · "+sale.optString("staff")+" · Lihat selengkapnya");
+            JSONObject sale=selected.get(i);Button detail=outlineBtn(date(sale.optLong("at"),"dd MMM · HH:mm")+" · "+money(sale.optLong("total"))+" · "+sale.optString("staff")+(sale.optLong("voidAt")>0?" · Dibatalkan":"")+" · Lihat selengkapnya");
             detail.setOnClickListener(v->detail(sale,payments));body.addView(detail);
         }
         if(selected.size()>shown){
@@ -207,7 +224,7 @@ public final class MerchantPosSalesActivity extends MerchantBaseActivity impleme
         }
     }
     private long remainder(JSONObject sale,Map<String,Long> payments){
-        return "debt".equals(sale.optString("method"))?Math.max(0,sale.optLong("total")-payments.getOrDefault(sale.optString("id"),0L)):0;
+        return sale.optLong("voidAt")==0&&"debt".equals(sale.optString("method"))?Math.max(0,sale.optLong("total")-payments.getOrDefault(sale.optString("id"),0L)):0;
     }
     private void detail(JSONObject sale,Map<String,Long> payments){
         StringBuilder info=new StringBuilder("Kasir: ").append(sale.optString("staff","—")).append('\n')
@@ -218,6 +235,7 @@ public final class MerchantPosSalesActivity extends MerchantBaseActivity impleme
                     .append(money(item.optInt("qty")*item.optLong("price"))).append('\n');
         }
         info.append("\nTotal ").append(money(sale.optLong("total")));
+        if(sale.optLong("voidAt")>0)info.append("\nDibatalkan · ").append(sale.optString("voidReason"));
         if("debt".equals(sale.optString("method")))info.append("\nSisa kasbon ").append(money(remainder(sale,payments)));
         if(!sale.isNull("costOfGoods"))info.append("\nModal ").append(money(sale.optLong("costOfGoods")))
                 .append("\nLaba kotor ").append(money(sale.optLong("grossProfit")));
@@ -233,7 +251,7 @@ public final class MerchantPosSalesActivity extends MerchantBaseActivity impleme
     }
     private void saveCsv(List<JSONObject> selected,Map<String,Long> payments){
         StringBuilder csv=new StringBuilder();csvLine(csv,COLUMNS);
-        for(JSONObject sale:selected)csvLine(csv,date(sale.optLong("at"),"yyyy-MM-dd HH:mm:ss"),sale.optString("id"),sale.optString("staff"),sale.optString("staffKey"),
+        for(JSONObject sale:selected)if(sale.optLong("voidAt")==0)csvLine(csv,date(sale.optLong("at"),"yyyy-MM-dd HH:mm:ss"),sale.optString("id"),sale.optString("staff"),sale.optString("staffKey"),
                 sale.optString("method"),sale.optString("subtotal"),sale.optString("discount"),sale.optString("tax"),
                 sale.optString("redeem"),sale.optString("total"),sale.isNull("costOfGoods")?"":sale.optString("costOfGoods"),
                 sale.isNull("grossProfit")?"":sale.optString("grossProfit"),Long.toString(remainder(sale,payments)));

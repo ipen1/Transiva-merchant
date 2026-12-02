@@ -362,7 +362,7 @@ public class LoginActivity extends MerchantAuthActivity {
 
                 MerchantAccounts.remember(this, session);
 
-                if (!session.isMerchantStaff()) MerchantLoginRepository.syncFcmAfterLogin(LoginActivity.this, result.user);
+                if (!session.isMerchantStaff() || MerchantAccounts.ORDERS.equals(session.merchantStaffRole())) MerchantLoginRepository.syncFcmAfterLogin(LoginActivity.this, result.user);
 
                 showMessage("Login berhasil", true);
                 setLoading(true);

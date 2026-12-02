@@ -111,9 +111,7 @@ public class MerchantDashboardActivity extends MerchantBaseActivity {
         cashier.setCompoundDrawablePadding(dp(5));
         cashier.setBackground(ui.touch(stroke(0xFFE4EFFF, 0xFF9BBDF4, dp(12))));
         cashier.setOnClickListener(v -> {
-            if (!dashboardLoaded) { toast("Status Premium sedang dimuat."); loadAll(); }
-            else if (premium) open(MerchantPosActivity.class);
-            else alert("Kasir Premium", "Hubungi Admin Transiva untuk mengaktifkan Premium.");
+            open(MerchantPosActivity.class);
         });
         cashier.setFocusable(true);
         LinearLayout.LayoutParams cashierParams = new LinearLayout.LayoutParams(0, -2, 1);

@@ -44,6 +44,7 @@ final class MerchantPushRegistration {
         try {
             SessionManager session = new SessionManager(app);
             if (!session.isLoggedIn() || !"merchant".equalsIgnoreCase(session.getRole())) return;
+            if (session.isMerchantStaff() && !MerchantAccounts.ORDERS.equals(session.merchantStaffRole())) return;
             String auth = session.getToken();
             if (auth.isEmpty() || !token.equals(session.getFcmToken())) return;
             SharedPreferences health = app.getSharedPreferences("merchant_push_health", 0);
@@ -77,6 +78,21 @@ final class MerchantPushRegistration {
         HttpURLConnection connection = null;
         boolean retry = true;
         try {
+            boolean staff = session.isMerchantStaff();
+            if (!staff) {
+                try { registerStaffPush(app, auth, payload); } catch (Exception ignored) {}
+            }
+            if (staff) {
+                int status = registerStaffPush(app, auth, payload);
+                if (!auth.equals(session.getToken())) return;
+                if (status >= 200 && status < 300) {
+                    health.edit().putString("confirmed_key", key).putLong("confirmed_at", System.currentTimeMillis())
+                            .putString("registration", "Notifikasi staf terdaftar").apply();
+                    return;
+                }
+                retry = status == 408 || status == 429 || status >= 500;
+                throw new IOException("Registrasi staf tertunda");
+            }
             connection = MerchantApiClient.open(app, "https://transiva.my.id/server/save_fcm_token.php");
             // Pin credentials to this job; a late request cannot claim a later account's session.
             connection.setRequestProperty("Authorization", "Bearer " + auth);
@@ -117,6 +133,20 @@ final class MerchantPushRegistration {
             long delay = new long[]{5, 30, 120}[attempt];
             IO.schedule(() -> upload(app, auth, token, key, payload, attempt + 1), delay, TimeUnit.SECONDS);
         }
+    }
+
+    private static int registerStaffPush(Context app, String auth, JSONObject payload) throws IOException {
+        HttpURLConnection request = MerchantApiClient.open(app, "https://transiva.my.id/server/merchant_staff_push_register.php");
+        try {
+            request.setRequestProperty("Authorization", "Bearer " + auth);
+            request.setRequestMethod("POST");
+            request.setRequestProperty("Content-Type", "application/json; charset=UTF-8");
+            request.setDoOutput(true);
+            try (OutputStream out = request.getOutputStream()) {
+                out.write(payload.toString().getBytes(StandardCharsets.UTF_8));
+            }
+            return request.getResponseCode();
+        } finally { request.disconnect(); }
     }
 
     static String hash(String value) throws Exception {
