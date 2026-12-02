@@ -64,9 +64,9 @@ public final class MerchantPosCheckoutActivity extends MerchantBaseActivity {
             if(source!=null)com.bumptech.glide.Glide.with(this).load(source).placeholder(R.drawable.ic_merchant_package).centerCrop().into(photo);
             LinearLayout info=column();info.setPadding(dp(7),0,dp(4),0);
             info.addView(tv(line.optString("name"),15,NAVY,true));
-            info.addView(sub(line.optInt("qty")+" × "+money(line.optLong("price"))));
+            info.addView(sub(MerchantPosUnits.quantity(line)+" × "+money(line.optLong("price"))));
             row.addView(info,new LinearLayout.LayoutParams(0,-2,1));
-            row.addView(tv(money(line.optInt("qty")*line.optLong("price")),14,NAVY,true));items.addView(row);
+            row.addView(tv(money(MerchantPosUnits.gross(line)),14,NAVY,true));items.addView(row);
             CheckBox discount=null;TextView reduction=null;
             if (line.optDouble("productPercent",0)>0) {
                 discount=new CheckBox(this);discount.setText("Diskon produk "+NumberFormat.getNumberInstance(new Locale("id","ID")).format(line.optDouble("productPercent"))+"%");discount.setChecked(true);
@@ -86,6 +86,11 @@ public final class MerchantPosCheckoutActivity extends MerchantBaseActivity {
         else detail.addView(detailRow("Petugas",tv(username(),14,NAVY,true)));
         points=input("Tukar poin (1 poin = Rp100)",InputType.TYPE_CLASS_NUMBER);
         points.setText("0");detail.addView(detailRow("Tukar poin · 1 poin = Rp100",points));
+        if(data.optBoolean("offline")){
+            customer.setEnabled(false);promo.setEnabled(false);points.setEnabled(false);
+            if(operator!=null)operator.setEnabled(false);
+            detail.addView(sub("Mode offline · Tunai. Transaksi disimpan di perangkat sampai tersinkron."));
+        }
         addCard(detail);
         LinearLayout pay=card();pay.addView(title("Pembayaran"));
         methods=new LinearLayout(this);pay.addView(methods);
@@ -112,6 +117,7 @@ public final class MerchantPosCheckoutActivity extends MerchantBaseActivity {
             public void afterTextChanged(android.text.Editable s){}
         };
         points.addTextChangedListener(watcher);cash.addTextChangedListener(watcher);
+        if(data.optBoolean("offline"))paymentMethod=0;
         updateMethod();refresh();save.setOnClickListener(v->submit());
     }
     private LinearLayout column(){LinearLayout row=new LinearLayout(this);row.setOrientation(LinearLayout.VERTICAL);return row;}
@@ -162,7 +168,7 @@ public final class MerchantPosCheckoutActivity extends MerchantBaseActivity {
     private void updateMethod(){
         methods.removeAllViews();
         String[] labels={"Tunai","QRIS","Kasbon"};
-        for(int i=0;i<labels.length;i++){
+        for(int i=0;i<(data.optBoolean("offline")?1:labels.length);i++){
             final int choice=i;
             Button button=i==paymentMethod?btn(labels[i]):outlineBtn(labels[i]);
             button.setBackground(stroke(i==paymentMethod?0xff0756c7:surface(),0xffb8cee6,dp(8)));
@@ -207,13 +213,13 @@ public final class MerchantPosCheckoutActivity extends MerchantBaseActivity {
         JSONArray finalLines=new JSONArray();
         for(int i=0;i<lines.length();i++){
             JSONObject line=new JSONObject(lines.getJSONObject(i).toString());
-            long amount=line.optInt("qty")*line.optLong("price");subtotal+=amount;
+            long amount=MerchantPosUnits.gross(line);subtotal+=amount;
             CheckBox option=productDiscounts.get(i);
             long reduction=option!=null&&option.isChecked()?Math.round(amount*line.optDouble("productPercent",0)/100):0;
             productDiscount+=reduction;
             tax+=Math.round((amount-reduction)*(1-rate/100)*line.optDouble("tax",0)/100);
             line.remove("productPercent");line.remove("photo");line.remove("image");
-            line.put("productDiscount",reduction).put("useProductDiscount",option!=null&&option.isChecked());
+            line.put("gross",amount).put("productDiscount",reduction).put("useProductDiscount",option!=null&&option.isChecked());
             finalLines.put(line);
         }
         long discount=productDiscount+Math.round((subtotal-productDiscount)*rate/100);
@@ -254,7 +260,7 @@ public final class MerchantPosCheckoutActivity extends MerchantBaseActivity {
             if("qris".equals(mode)&&(ref.isEmpty()||ref.length()>120))throw new IllegalArgumentException("Isi referensi QRIS yang sudah dikonfirmasi.");
             if("debt".equals(mode)&&buyer.optString("id").isEmpty())throw new IllegalArgumentException("Pilih pelanggan untuk kasbon.");
             sale.put("id",UUID.randomUUID().toString()).put("at",System.currentTimeMillis())
-                .put("method",mode).put("customer",buyer.optString("id")).put("customerName",buyer.optString("name","Pelanggan umum"))
+                .put("offline",data.optBoolean("offline")).put("method",mode).put("customer",buyer.optString("id")).put("customerName",buyer.optString("name","Pelanggan umum"))
                 .put("staff",isStaff()?username():chosen("staff",operator,true).optString("name","Pemilik outlet"))
                 .put("staffKey",isStaff()?"login:"+username():operator.getSelectedItemPosition()==0?"owner":"staff:"+chosen("staff",operator,true).optString("id"))
                 .put("typeId",chosen("types",type,false).optString("id"))

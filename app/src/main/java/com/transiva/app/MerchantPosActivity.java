@@ -60,13 +60,21 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
     private final android.net.ConnectivityManager.NetworkCallback recoveryNetwork=new android.net.ConnectivityManager.NetworkCallback(){
         @Override public void onCapabilitiesChanged(android.net.Network network,android.net.NetworkCapabilities capabilities){
             if(capabilities.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED))
-                recoveryTimer.post(retrySave);
+                recoveryTimer.post(()->{retrySave.run();syncOffline();});
         }
     };
     private boolean recoveryNetworkRegistered;
     private int cashierHistoryLimit=8;
     private Runnable afterSave;
-    private MerchantPosPending pendingStore;
+    private MerchantPosPending pendingStore, offlineStore;
+    private JSONObject offlineJournal=new JSONObject();
+    private final Map<String,Long> offlineStock=new HashMap<>();
+    private boolean retailAvailable, offlineSyncing, offlineJournalFailed;
+    private boolean offlineReadyCache;
+    private long offlineUntil;
+    private String offlineIssue="";
+    private boolean offlineConflict;
+    private final Runnable resumeOfflineSync=this::syncOffline;
     private final MerchantSmartScanner.Selection cameraSelection=new MerchantSmartScanner.Selection();
     private String outlet="", screen="home", receipt="", query="", importKind="", exportText="";
     private int revision, historyLimit=50, catalogLimit=50;
@@ -130,6 +138,14 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         });
         MerchantWindowInsets.requestWhenAttached(shell);
         pendingStore=new MerchantPosPending(this,sessionManager.getUserId(),username(),isStaff());
+        offlineStore=new MerchantPosPending(this,sessionManager.getUserId(),username(),isStaff(),"pos-offline-");
+        try{
+            JSONObject cached=offlineStore.read();
+            if(cached!=null){offlineJournal=cached;indexOfflineStock();}
+        }catch(Exception failure){
+            offlineJournalFailed=true;
+            toast("Antrean offline belum dapat dibaca. Data lokal tetap disimpan.");
+        }
         try {
             JSONObject recovery=pendingStore.read();
             if (recovery!=null) {
@@ -187,6 +203,7 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
             catch(RuntimeException ignored){}
         }
         recoveryTimer.post(retrySave);
+        recoveryTimer.post(resumeOfflineSync);
     }
     @Override protected void onPause(){
         foreground=false;
@@ -217,10 +234,11 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
     private boolean alive() { return !isDestroyed() && !isFinishing() && screenToken().equals(sessionManager.getToken()); }
 
     private void load(boolean refreshOutlets) {
-        if (busy || pending!=null) return;
+        if (busy || pending!=null || offlineSyncing) return;
+        if(!MerchantConnectivity.isOnline(this)&&restoreOffline()){render();return;}
         busy=true;
         render();
-        final String chosen=outlet.isEmpty()?branchId():outlet;
+        final String chosen=hasOfflineQueue()?offlineJournal.optString("outlet"):outlet.isEmpty()?branchId():outlet;
         final JSONArray known=branches;
         worker.execute(()->{
             try {
@@ -244,12 +262,17 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
                     if (!outlet.isEmpty()&&!outlet.equals(selected)) cart.clear();
                     outlet=selected;
                     book=normalize(result.optJSONObject("book"));
+                    retailAvailable=result.optInt("pos_protocol")>=3;
+                    offlineUntil=result.optLong("offline_until");
+                    offlineReadyCache=false;
+                    retailView=null;retailError="";
                     setCashierPage(result);
                     writable=result.optBoolean("active",true);
                     plan=result.optJSONObject("plan");
                     catalog=array(result,"catalog");
                     revision=result.optInt("revision");
                     busy=false;
+                    refreshOfflineCache();
                     if(requiresPin(screen)||(!writable&&!readOnlyScreen(screen)))screen="home";
                     if(!deferredMenu.isEmpty()){
                         if(!requiresPin(deferredMenu))screen=deferredMenu;
@@ -266,11 +289,14 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
                     if (nextCheckout!=null) receiveCheckout(nextCheckout);
                     String nextBarcode=deferredBarcode;deferredBarcode=null;
                     if (nextBarcode!=null) scanResult(nextBarcode,true);
+                    syncOffline();
                 });
             } catch (Exception failure) {
                 runOnUiThread(()->{
                     if (!alive()) return;
-                    busy=false; book=null;
+                    busy=false;
+                    if(!MerchantConnectivity.isOnline(this)&&restoreOffline()){render();return;}
+                    book=null;
                     render();
                     content.addView(text(message(failure,"Kasir belum dapat dimuat."),14,INK,false));
                     place(content,action("Coba lagi",0,()->load(true),true),10);
@@ -289,7 +315,7 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         commit(edit,success,null);
     }
     private void commit(Edit edit,Runnable success,JSONObject sale) {
-        if (busy || pending!=null || book==null || !writable) return;
+        if (busy || pending!=null || book==null || !writable || offlineSyncing) return;
         try {
             JSONObject payload=new JSONObject().put("revision",revision).put("request",UUID.randomUUID().toString());
             if(sale==null){
@@ -363,12 +389,15 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
                         receipt=recentReceipt.optString("id");
                         screen="receipt";
                     }
+                    if(sent.has("retail")){retailView=null;retailError="";toast(result.optString("message","Data tersimpan."));}
                     if(sent.has("void_sale")||branches.length()==0||result.optBoolean("replayed")||result.optBoolean("reload_catalog")){
                         if(sent.has("void_sale")) toast(result.optString("message","Transaksi dibatalkan."));
                         load(true);return;
                     }
+                    refreshOfflineCache();
                     render();
                     toast("Data tersimpan.");
+                    syncOffline();
                 });
             } catch (Exception failure) {
                 runOnUiThread(()->{ if (alive()) { busy=false; render(); retryAfterFailure(); } });
@@ -479,7 +508,8 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
             case "discounts":return "Diskon"; case "types":return "Tipe order"; case "staff":return "Pegawai";
             case "attendance":return "Absensi"; case "people":return "Pelanggan"; case "surveys":return "Survei pelanggan";
             case "report":return "Laporan penjualan"; case "outlets":return "Outlet"; case "qris":return "QRIS outlet";
-            case "plan":return "Langganan Kasir"; default:return "Struk";
+            case "plan":return "Langganan Kasir"; case "supplier":return "Barang masuk";
+            case "reorder":return "Daftar belanja ulang"; case "shift":return "Shift kasir"; default:return "Struk";
         }
     }
     private boolean readOnlyScreen(String key){
@@ -487,9 +517,13 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
     }
     private void go(String next) {
         if (busy || pending!=null || book==null) return;
+        if (!MerchantConnectivity.isOnline(this) && !("home".equals(next)||"sale".equals(next)||"receipt".equals(next))){
+            toast("Menu ini memerlukan internet.");return;
+        }
         if (!writable && !readOnlyScreen(next)) {toast("Premium berakhir. Kasir dalam mode riwayat.");return;}
-        if (staffRole(MerchantAccounts.CASHIER) && !("home".equals(next)||"sale".equals(next)||"receipt".equals(next))) return;
+        if (staffRole(MerchantAccounts.CASHIER) && !("home".equals(next)||"sale".equals(next)||"receipt".equals(next)||"shift".equals(next))) return;
         closeDrawer();
+        if(retailScreen(next)){retailView=null;retailError="";}
         if(requiresPin(next)){unlock(()->{deferredMenu=next;load(false);});return;}
         screen=next;
         if ("sale".equals(next) && cart.isEmpty()) load(false); else render();
@@ -600,6 +634,7 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
     }
     private void chooseOutlet() {
         if (isStaff() || busy || pending!=null || branches.length()==0) return;
+        if(hasOfflineQueue()){toast("Selesaikan antrean offline sebelum pindah outlet.");return;}
         List<JSONObject> available=rows(branches);
         String[] names=available.stream().map(item->label(item,"Outlet")).toArray(String[]::new);
         new AlertDialog.Builder(this).setTitle("Pilih outlet").setItems(names,(dialog,index)->{
@@ -621,7 +656,7 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
     @Override public void onBackPressed() {
         if (overlay!=null) closeDrawer();
         else if (busy || pending!=null) toast("Selesaikan penyimpanan terlebih dahulu.");
-        else if ("receipt".equals(screen)) go(staffRole(MerchantAccounts.CASHIER)?"home":"history");
+        else if ("receipt".equals(screen)) go(staffRole(MerchantAccounts.CASHIER)||!MerchantConnectivity.isOnline(this)?"home":"history");
         else if (!"home".equals(screen) && book!=null) go("home");
         else exit();
     }
@@ -634,6 +669,9 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
             case "receipt": receipt();break;
             case "products": products();break;
             case "cash": cash();break;
+            case "supplier": supplierScreen();break;
+            case "reorder": reorderScreen();break;
+            case "shift": shiftScreen();break;
             case "report": report();break;
             case "attendance": attendance();break;
             case "staff": employees();break;
@@ -667,6 +705,7 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         return Math.max(0,amount);
     }
     private void cashierHome() {
+        if(!MerchantConnectivity.isOnline(this)||hasOfflineQueue())offlineActions();
         LinearLayout start=(LinearLayout)action("Mulai Transaksi",glyph("sale"),()->go("sale"),
                 ACCENT,Color.WHITE,ACCENT,74);
         GradientDrawable fill=new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
@@ -679,6 +718,10 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         caption.setTextSize(19);
         caption.setLayoutParams(new LinearLayout.LayoutParams(-2,-2));
         place(content,start,10);
+        if(retailAvailable&&MerchantConnectivity.isOnline(this)){
+            place(content,action("Shift kasir",glyph("cash"),()->go("shift"),false),6);
+            if(!hasOfflineQueue())offlineActions();
+        }
 
         LinearLayout heading=horizontal();
         weight(heading,text("Transaksi saya",17,INK,true),0);
@@ -794,6 +837,11 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
             cashierHome();
             return;
         }
+        offlineActions();
+        if(!MerchantConnectivity.isOnline(this)){
+            place(content,action("Mulai transaksi tunai",glyph("sale"),()->go("sale"),true),8);
+            return;
+        }
         String now=day(System.currentTimeMillis());
         JSONArray sales=reportSales();
         boolean hiddenFinance=requiresPin("report");
@@ -818,6 +866,10 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         stock.getChildAt(1).setLayoutParams(new LinearLayout.LayoutParams(0,-2,1));
         stock.addView(text(low+" produk  ›",13,INK,false));place(content,stock,7);
         place(content,text("Kelola outlet",19,INK,true),13);
+        if(retailAvailable&&!isStaff()){
+            LinearLayout retail=horizontal();tile(retail,"supplier",0);tile(retail,"reorder",7);place(content,retail,6);
+            place(content,action("Buka atau tutup shift",glyph("cash"),()->go("shift"),false),7);
+        }
         String[] keys={"products","cash","report","people","staff","outlets"};
         for (int i=0;i<keys.length;i+=2) {
             LinearLayout row=horizontal();
@@ -842,14 +894,73 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         if (control!=null) place(row,control,7);
         place(target,row,7);
     }
+    private JSONObject baseProduct(JSONObject data,String id) {
+        JSONObject linked=find(catalog,"id",id);
+        return linked!=null?linked:find(array(data,"products"),"id",id);
+    }
     private JSONObject product(JSONObject data,String id) {
-        JSONObject linked=find(catalog,"id",id);return linked!=null?linked:find(array(data,"products"),"id",id);
+        JSONObject original=baseProduct(data,MerchantPosUnits.base(id));
+        if(original==null)return null;
+        String unit=MerchantPosUnits.unit(id);
+        if("pcs".equals(unit))return "kg".equals(original.optString("saleMeasure"))?null:original;
+        if("kg".equals(unit)&&!"kg".equals(original.optString("saleMeasure")))return null;
+        if(!"kg".equals(unit)&&original.optLong("pack".equals(unit)?"packPrice":"casePrice")<=0)return null;
+        try{
+            JSONObject copy=new JSONObject(original.toString()).put("id",id).put("unit",unit);
+            if(!"kg".equals(unit)){
+                boolean pack="pack".equals(unit);
+                copy.put("name",label(original,"Produk")+" · "+(pack?"Pack":"Dus"));
+                copy.put("price",original.optLong(pack?"packPrice":"casePrice"));
+                copy.put("factor",original.optInt(pack?"packSize":"caseSize",1));
+            }
+            return copy;
+        }catch(org.json.JSONException ignored){return null;}
+    }
+    private List<JSONObject> saleProducts(){
+        List<JSONObject> items=new ArrayList<>();
+        for(JSONObject original:productsList()){
+            String id=original.optString("id");
+            if("kg".equals(original.optString("saleMeasure"))){
+                items.add(product(book,MerchantPosUnits.key(id,"kg")));
+            }else{
+                items.add(original);
+                for(String unit:new String[]{"pack","dus"}){
+                    JSONObject variant=product(book,MerchantPosUnits.key(id,unit));
+                    if(variant!=null)items.add(variant);
+                }
+            }
+        }
+        return items;
     }
     private boolean canSell(JSONObject item,int qty) {
-        return item!=null && item.optString("reason").isEmpty() && (item.isNull("stock") || item.optInt("stock")>=qty);
+        if(item==null||!item.optString("reason").isEmpty()||qty<1||qty>999999)return false;
+        if(item.isNull("stock"))return true;
+        String key=item.optString("id"), base=MerchantPosUnits.base(key);
+        long used=(long)qty*item.optInt("factor",1)+offlineStockUsed(base);
+        for(Map.Entry<String,Integer> entry:cart.items().entrySet()){
+            if(!key.equals(entry.getKey())&&base.equals(MerchantPosUnits.base(entry.getKey()))){
+                JSONObject other=product(book,entry.getKey());
+                if(other!=null)used+=(long)entry.getValue()*other.optInt("factor",1);
+            }
+        }
+        return used<=item.optInt("stock");
     }
     private String stock(JSONObject product) {
-        return product.isNull("stock")?"Stok tidak dilacak":"Stok "+product.optLong("stock");
+        if(product.isNull("stock"))return "Stok tidak dilacak";
+        long remaining=Math.max(0,product.optLong("stock")-offlineStockUsed(MerchantPosUnits.base(product.optString("id"))));
+        if("kg".equals(product.optString("saleMeasure")))return "Stok "+MerchantPosUnits.quantity((int)remaining,"kg");
+        return "Stok "+remaining+" pcs";
+    }
+    private void weigh(String key,boolean scanned){
+        JSONObject product=product(book,key);
+        if(product==null)return;
+        LinearLayout form=formBody();
+        EditText amount=field(form,"Berat dalam kg","",InputType.TYPE_CLASS_NUMBER|InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        ask(label(product,"Produk timbang"),form,"Tambah",()->{
+            int grams=MerchantPosUnits.grams(entered(amount));
+            if(!canSell(product,cart.quantity(key)+grams))throw new IllegalArgumentException("Stok timbang tidak mencukupi.");
+            add(key,grams,scanned);
+        });
     }
     private void add(String id,int delta) {
         add(id,delta,false);
@@ -907,11 +1018,12 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         for (Map.Entry<String,Integer> entry:cart.items().entrySet()) {
             JSONObject product=product(book,entry.getKey());int amount=entry.getValue();
             if (product==null) continue;
-            qty+=amount;
-            long base=product.optLong("price")*amount;
+            qty++;
+            String unit=MerchantPosUnits.unit(entry.getKey());
+            long base=MerchantPosUnits.gross(amount,product.optLong("price"),unit);
             long net=base-Math.round(base*product.optDouble("posDiscount",0)/100);
             price+=net+Math.round(net*product.optDouble("tax",0)/100);
-            lines.add(label(product,"Produk")+" × "+amount);
+            lines.add(label(product,"Produk")+" × "+MerchantPosUnits.quantity(amount,unit));
         }
         LinearLayout summary=horizontal();pad(summary,3,2);
         summary.setMinimumHeight(dp(36));
@@ -942,7 +1054,7 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         showMissingProducts(results);
         int count=0;
         String filter=query.trim().toLowerCase(Locale.ROOT);
-        for (JSONObject row:productsList()) {
+        for (JSONObject row:saleProducts()) {
             String id=row.optString("id");boolean linked=id.startsWith("menu:");
             if (("Menu Merchant".equals(saleFilter)&&!linked)||("Produk Kasir".equals(saleFilter)&&linked)) continue;
             String metadata=(label(row,"")+" "+row.optString("barcode")+" "+row.optString("category")).toLowerCase(Locale.ROOT);
@@ -962,6 +1074,15 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
     private void attachQuantity(LinearLayout wrapper,LinearLayout line,JSONObject product,String id,int quantity) {
         LinearLayout controls=horizontal();
         String name=label(product,"produk");
+        if("kg".equals(product.optString("unit"))){
+            wrapper.addView(line);
+            if(quantity>0)place(wrapper,text(MerchantPosUnits.quantity(quantity,"kg")+" di keranjang",13,INK,true),4);
+            LinearLayout tools=horizontal();
+            if(quantity>0)weight(tools,action("Hapus",0,()->add(id,-quantity),false),0);
+            if(canSell(product,quantity+1))weight(tools,action("Tambah berat",0,()->weigh(id,false),true),quantity>0?6:0);
+            place(wrapper,tools,4);
+            return;
+        }
         if(quantity>0){
             controls.addView(quantityButton(false,"Kurangi "+name,()->add(id,-1),true));
             TextView count=text(Integer.toString(quantity),15,INK,true);
@@ -1046,25 +1167,28 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         throw new IllegalArgumentException("Isi angka dari 0 sampai "+maximum+".");
     }
     private void checkout() {
-        if (cart.isEmpty()||busy||pending!=null) return;
+        if (cart.isEmpty()||busy||pending!=null||offlineSyncing) return;
         try {
             JSONArray lines=new JSONArray();
             int photoBudget=96000;
             for (Map.Entry<String,Integer> entry:cart.items().entrySet()) {
                 JSONObject product=product(book,entry.getKey());
                 if (!canSell(product,entry.getValue())) throw new IllegalArgumentException("Ketersediaan produk berubah.");
-                JSONObject line=record(entry.getKey(),label(product,"Produk")).put("qty",entry.getValue())
+                JSONObject line=record(MerchantPosUnits.base(entry.getKey()),label(product,"Produk")).put("qty",entry.getValue())
+                        .put("unit",MerchantPosUnits.unit(entry.getKey())).put("stockQty",entry.getValue()*(long)product.optInt("factor",1))
                         .put("price",product.optLong("price")).put("tax",product.optDouble("tax",0))
                         .put("productPercent",product.optDouble("posDiscount",0)).put("image",product.optString("image"));
                 String photo=product.optString("photo");
                 if(photo.length()<=photoBudget){line.put("photo",photo);photoBudget-=photo.length();}
                 lines.put(line);
             }
-            JSONObject data=new JSONObject().put("items",lines).put("outlet",outlet).put("revision",revision)
+            boolean offline=offlineCheckout();
+            if(offline && !offlineReady())throw new IllegalArgumentException("Sambungkan internet dan aktifkan mode offline terlebih dahulu.");
+            JSONObject data=new JSONObject().put("items",lines).put("outlet",outlet).put("revision",revision).put("offline",offline)
                     .put("outlet_name",outletName()).put("qr",book.optString("qrImage"));
             for (String key:new String[]{"types","people","discounts","staff"}) {
                 JSONArray options=new JSONArray();
-                for(JSONObject choice:rows(array(book,key))) options.put(record(choice.optString("id"),label(choice,""))
+                for(JSONObject choice:rows(array(book,key))) if(!offline||"types".equals(key)) options.put(record(choice.optString("id"),label(choice,""))
                         .put("points",choice.optLong("points")).put("member",choice.optDouble("member",0)).put("percent",choice.optDouble("percent",0)));
                 data.put(key,options);
             }
@@ -1082,6 +1206,12 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         }
         try {
             JSONObject sale=new JSONObject(result.getStringExtra(MerchantPosCheckoutActivity.SALE));
+            if(sale.optBoolean("offline")||(!MerchantConnectivity.isOnline(this)&&offlineReady()
+                    &&"cash".equals(sale.optString("method"))&&sale.optString("customer").isEmpty()
+                    &&sale.optString("promoId").isEmpty()&&sale.optLong("redeem")==0)){
+                saveOffline(sale);
+                return;
+            }
             commit(null,()->{
                 for (JSONObject line:rows(array(sale,"items"))) {
                     JSONObject linked=find(catalog,"id",line.optString("id"));
@@ -1091,8 +1221,236 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
                 }
                 cart.clear();receipt=sale.optString("id");screen="receipt";
             },sale);
-        }catch(Exception failure){toast("Rincian checkout belum dapat disimpan.");}
+        }catch(Exception failure){toast(message(failure,"Rincian checkout belum dapat disimpan."));}
     }
+    private JSONArray offlineQueue(){return array(offlineJournal,"queue");}
+    private boolean hasOfflineQueue(){return offlineQueue().length()>0;}
+    private boolean offlineCheckout(){return !MerchantConnectivity.isOnline(this)||hasOfflineQueue();}
+    private boolean offlineReady(){
+        return !offlineJournalFailed && writable && offlineUntil>System.currentTimeMillis()
+                && (offlineReadyCache||outlet.equals(offlineJournal.optString("outlet")));
+    }
+
+    private long offlineStockUsed(String base){
+        return outlet.equals(offlineJournal.optString("outlet"))?offlineStock.getOrDefault(base,0L):0L;
+    }
+
+    private void indexOfflineStock(){
+        offlineStock.clear();
+        for(JSONObject job:rows(offlineQueue())){
+            for(JSONObject line:rows(array(job.optJSONObject("sale"),"items")))
+                offlineStock.merge(line.optString("id"),line.optLong("stockQty",line.optLong("qty")),Long::sum);
+        }
+    }
+
+    private void storeOffline(JSONObject latest) throws Exception {
+        offlineStore.write(latest);
+        offlineJournal=latest;
+        indexOfflineStock();
+    }
+
+    private JSONArray stripOfflineProducts(JSONArray source) throws Exception{
+        JSONArray clean=new JSONArray();
+        String[] keys={"id","name","price","stock","barcode","category","tax","posDiscount","reason",
+                "saleMeasure","packSize","packPrice","caseSize","casePrice","requiresTopping"};
+        for(JSONObject row:rows(source)){
+            JSONObject copy=new JSONObject();
+            for(String key:keys)if(row.has(key))copy.put(key,row.opt(key));
+            clean.put(copy);
+        }
+        return clean;
+    }
+
+    private void refreshOfflineCache(){
+        if(offlineJournalFailed||book==null||outlet.isEmpty())return;
+        if(hasOfflineQueue()&&!outlet.equals(offlineJournal.optString("outlet")))return;
+        try{
+            if(offlineUntil<=0){
+                if(outlet.equals(offlineJournal.optString("outlet")))
+                    storeOffline(new JSONObject(offlineJournal.toString()).put("until",0));
+                return;
+            }
+            JSONObject latest=new JSONObject(offlineJournal.toString()).put("outlet",outlet)
+                    .put("until",offlineUntil).put("revision",revision)
+                    .put("branch",record(outlet,outletName()))
+                    .put("book",new JSONObject().put("products",stripOfflineProducts(array(book,"products")))
+                            .put("types",array(book,"types")))
+                    .put("catalog",stripOfflineProducts(catalog));
+            storeOffline(latest);
+        }catch(Exception failure){
+            toast("Katalog offline belum dapat diperbarui.");
+        }
+    }
+
+    private boolean restoreOffline(){
+        JSONObject snapshot=offlineJournal.optJSONObject("book");
+        String cachedOutlet=offlineJournal.optString("outlet");
+        if(snapshot==null||cachedOutlet.isEmpty()||(!hasOfflineQueue()&&!outlet.isEmpty()&&!cachedOutlet.equals(outlet)))return false;
+        offlineUntil=offlineJournal.optLong("until");
+        offlineReadyCache=true;
+        retailAvailable=true;
+        writable=true;
+        outlet=cachedOutlet;
+        book=normalize(snapshot);
+        branches=new JSONArray().put(offlineJournal.optJSONObject("branch"));
+        catalog=array(offlineJournal,"catalog");
+        revision=offlineJournal.optInt("revision");
+        if(!"sale".equals(screen)&&!"receipt".equals(screen))screen="home";
+        return true;
+    }
+
+    private void saveOffline(JSONObject sale) throws Exception{
+        if(!offlineReady())throw new IllegalArgumentException("Izin tunai offline berakhir atau belum diaktifkan.");
+        if(offlineQueue().length()>=100)throw new IllegalArgumentException("Antrean mencapai 100 transaksi. Sambungkan internet.");
+        if(!"cash".equals(sale.optString("method"))||!sale.optString("customer").isEmpty()
+                ||!sale.optString("promoId").isEmpty()||sale.optLong("redeem")!=0)
+            throw new IllegalArgumentException("Offline hanya mendukung tunai untuk pelanggan umum, tanpa poin atau promo pelanggan.");
+        sale.put("offline",true);
+        JSONObject latest=new JSONObject(offlineJournal.toString());
+        JSONArray jobs=array(latest,"queue");
+        jobs.put(new JSONObject().put("revision",revision).put("request",UUID.randomUUID().toString()).put("sale",sale));
+        latest.put("queue",jobs).put("lastReceipt",sale).put("lastReceiptId",sale.optString("id"));
+        storeOffline(latest);
+        cart.clear();receipt=sale.optString("id");screen="receipt";
+        render();
+        syncOffline();
+    }
+
+    private void syncOffline(){
+        if(!alive()||!foreground||offlineSyncing||busy||pending!=null||!hasOfflineQueue()||!MerchantConnectivity.isOnline(this))return;
+        offlineSyncing=true;
+        JSONObject job=offlineQueue().optJSONObject(0);
+        String location=offlineJournal.optString("outlet");
+        worker.execute(()->{
+            try{
+                JSONObject response=new JSONObject(postJson(endpoint(location),job));
+                runOnUiThread(()->{
+                    offlineSyncing=false;
+                    if(!alive())return;
+                    if(!response.optBoolean("success")){
+                        String code=response.optString("code");
+                        offlineIssue=response.optString("message","Transaksi perlu diperiksa.");
+                        offlineConflict="POS_INVALID_SALE".equals(code)||"POS_CATALOG_CHANGED".equals(code);
+                        if("POS_TEMPORARY".equals(code)&&foreground){
+                            recoveryTimer.removeCallbacks(resumeOfflineSync);
+                            recoveryTimer.postDelayed(resumeOfflineSync,15000);
+                        }
+                        toast(offlineIssue);
+                        if("home".equals(screen))render();
+                        return;
+                    }
+                    try{
+                        JSONObject updated=new JSONObject(offlineJournal.toString());
+                        JSONArray rest=array(updated,"queue");
+                        rest.remove(0);
+                        JSONObject authoritative=response.optJSONObject("book");
+                        if(authoritative!=null){
+                            JSONObject snapshot=updated.optJSONObject("book");
+                            snapshot.put("products",stripOfflineProducts(array(authoritative,"products")));
+                        }
+                        JSONArray snapshotCatalog=array(updated,"catalog");
+                        for(JSONObject line:rows(array(job.optJSONObject("sale"),"items"))){
+                            JSONObject linked=find(snapshotCatalog,"id",line.optString("id"));
+                            if(linked!=null&&!linked.isNull("stock")){
+                                int stock=Math.max(0,linked.optInt("stock")-line.optInt("stockQty",line.optInt("qty")));
+                                linked.put("stock",stock);
+                            }
+                        }
+                        String savedId=job.optJSONObject("sale").optString("id");
+                        if(savedId.equals(updated.optString("lastReceiptId"))){
+                            updated.remove("lastReceiptId");updated.remove("lastReceipt");
+                        }
+                        updated.put("revision",response.optInt("revision",revision));
+                        storeOffline(updated);
+                        offlineIssue="";offlineConflict=false;
+                        JSONObject confirmed=response.optJSONObject("receipt");
+                        if(confirmed!=null&&savedId.equals(receipt))recentReceipt=confirmed;
+                        if(!hasOfflineQueue()) load(true);
+                        else {
+                            if(offlineReadyCache)restoreOffline();
+                            syncOffline();
+                        }
+                    }catch(Exception failure){toast("Antrean lokal belum bisa diperbarui. Coba sinkronkan ulang.");}
+                });
+            }catch(Exception failure){
+                runOnUiThread(()->{
+                    offlineSyncing=false;
+                    if(!alive())return;
+                    offlineIssue="Menunggu koneksi ke server.";
+                    offlineConflict=false;
+                    recoveryTimer.removeCallbacks(resumeOfflineSync);
+                    if(foreground)recoveryTimer.postDelayed(resumeOfflineSync,15000);
+                });
+            }
+        });
+    }
+
+    private void offlineActions(){
+        if(!retailAvailable&&!offlineReadyCache&&!hasOfflineQueue())return;
+        if(hasOfflineQueue()){
+            place(content,action("Sinkronkan "+offlineQueue().length()+" transaksi tunai",0,this::syncOffline,true),6);
+            if(!offlineIssue.isEmpty())place(content,text(offlineIssue,13,0xff992f19,true),5);
+            place(content,action("Lihat antrean offline",0,this::showOfflineQueue,false),6);
+            if(offlineConflict&&!offlineSyncing)
+                place(content,action("Catat penyelesaian transaksi gagal",0,this::reconcileOffline,false),6);
+        }else if(writable&&MerchantConnectivity.isOnline(this)){
+            place(content,action(offlineReady()?"Perpanjang izin tunai offline":"Aktifkan tunai offline",0,()->
+                    confirm("Izin tunai offline","Berlaku 24 jam untuk satu akun dan perangkat di outlet ini.",
+                            ()->retailCommand("offline_enable",new JSONObject())),false),6);
+        }else if(offlineReady()){
+            place(content,text("Mode offline · Tunai",13,ACCENT,true),6);
+        }else if(!MerchantConnectivity.isOnline(this)){
+            place(content,text("Mode tunai offline tidak aktif. Sambungkan internet.",13,INK,false),6);
+        }
+        if(array(offlineJournal,"reconciled").length()>0)
+            place(content,action("Salin catatan rekonsiliasi",0,()->copyRetailText("Rekonsiliasi kasir",
+                    array(offlineJournal,"reconciled").toString()),false),6);
+    }
+
+    private void reconcileOffline(){
+        if(!offlineConflict||offlineSyncing||!hasOfflineQueue())return;
+        JSONObject job=offlineQueue().optJSONObject(0);
+        JSONObject sale=job.optJSONObject("sale");
+        LinearLayout form=formBody();
+        place(form,text("Gunakan setelah uang dikembalikan atau penjualan sudah dicatat kembali.",13,INK,false),4);
+        place(form,text(rup(sale.optLong("total"))+" · "+sale.optString("id"),13,INK,true),6);
+        EditText note=field(form,"Tindakan yang sudah dilakukan","",InputType.TYPE_CLASS_TEXT);
+        ask("Selesaikan transaksi offline",form,"Simpan penyelesaian",()->{
+            String reason=required(note);
+            if(reason.length()>240)throw new IllegalArgumentException("Catatan maksimal 240 karakter.");
+            if(offlineSyncing||offlineQueue().optJSONObject(0)!=job)throw new IllegalArgumentException("Antrean berubah.");
+            JSONArray remaining=array(new JSONObject(offlineJournal.toString()),"queue");
+            remaining.remove(0);
+            JSONObject state=new JSONObject(offlineJournal.toString());
+            JSONArray archived=array(state,"reconciled");
+            archived.put(new JSONObject().put("job",job).put("note",reason).put("at",System.currentTimeMillis()));
+            state.put("queue",remaining).put("reconciled",archived);
+            if(sale.optString("id").equals(state.optString("lastReceiptId"))){
+                state.remove("lastReceiptId");state.remove("lastReceipt");
+            }
+            storeOffline(state);
+            offlineIssue="";offlineConflict=false;
+            render();
+            syncOffline();
+        });
+    }
+
+    private void showOfflineQueue(){
+        List<JSONObject> jobs=rows(offlineQueue());
+        String[] labels=new String[jobs.size()];
+        for(int i=0;i<jobs.size();i++){
+            JSONObject sale=jobs.get(i).optJSONObject("sale");
+            labels[i]=format("dd MMM HH:mm",sale.optLong("at"))+" · "+rup(sale.optLong("total"));
+        }
+        new AlertDialog.Builder(this).setTitle("Menunggu sinkronisasi")
+                .setItems(labels,(dialog,index)->{
+                    recentReceipt=jobs.get(index).optJSONObject("sale");
+                    receipt=recentReceipt.optString("id");
+                    go("receipt");
+                }).setNeutralButton("Salin data",(dialog,which)->copyRetailText("Antrean kasir",offlineQueue().toString()))
+                .setPositiveButton("Tutup",null).show();
+    }
+
     private void history() {
         List<JSONObject> list=rows(array(book,"sales"));Collections.reverse(list);
         if (list.isEmpty()) place(content,text("Belum ada transaksi.",14,INK,false),8);
@@ -1107,11 +1465,12 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
     private List<String> receiptLines(JSONObject sale) {
         List<String> lines=new ArrayList<>();
         if(sale.optLong("voidAt")>0) lines.add("TRANSAKSI DIBATALKAN");
+        if(sale.optBoolean("offline")) lines.add("MENUNGGU SINKRONISASI");
         lines.add("TRANSIVA · "+sale.optString("outlet"));lines.add("No. "+sale.optString("id"));
         lines.add(format("dd MMM yyyy HH:mm",sale.optLong("at")));lines.add(sale.optString("customerName")+" · "+sale.optString("type"));
         lines.add("Petugas "+sale.optString("staff"));lines.add(" ");
         for (JSONObject line:rows(array(sale,"items"))) {
-            lines.add(line.optInt("qty")+" × "+label(line,"Produk")+"   "+rup(line.optInt("qty")*line.optLong("price")));
+            lines.add(MerchantPosUnits.quantity(line)+" × "+label(line,"Produk")+"   "+rup(MerchantPosUnits.gross(line)));
             if (line.optLong("productDiscount")>0) lines.add("  Diskon produk -"+rup(line.optLong("productDiscount")));
         }
         lines.add("Subtotal "+rup(sale.optLong("subtotal")));lines.add("Diskon "+rup(sale.optLong("discount")));
@@ -1130,6 +1489,10 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         JSONObject saved=cashier
                 ? find(cashierSales==null?new JSONArray():cashierSales,"id",receipt)
                 : find(array(book,"sales"),"id",receipt);
+        if(saved==null&&receipt.equals(offlineJournal.optString("lastReceiptId"))){
+            JSONObject local=offlineJournal.optJSONObject("lastReceipt");
+            if(local!=null)saved=local;
+        }
         if(saved==null&&recentReceipt!=null&&receipt.equals(recentReceipt.optString("id")))saved=recentReceipt;
         if(saved==null){
             if(cashier){
@@ -1164,9 +1527,9 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         place(paper,text("Petugas: "+sale.optString("staff"),13,INK,false),3);
         divider(paper);
         for (JSONObject line:rows(array(sale,"items"))) {
-            long gross=line.optInt("qty")*line.optLong("price"), off=line.optLong("productDiscount");
+            long gross=MerchantPosUnits.gross(line), off=line.optLong("productDiscount");
             receiptRow(paper,label(line,"Produk"),rup(gross),true);
-            place(paper,text(line.optInt("qty")+" × "+rup(line.optLong("price")),12,0xff43526a,false),2);
+            place(paper,text(MerchantPosUnits.quantity(line)+" × "+rup(line.optLong("price")),12,0xff43526a,false),2);
             if(off>0)receiptRow(paper,"Diskon produk","−"+rup(off),false);
         }
         divider(paper);
@@ -1190,10 +1553,11 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
             if(sale.optLong("voidRefund")>0)
                 receiptRow(paper,"Dana dikembalikan",rup(sale.optLong("voidRefund")),true);
         }
+        if(sale.optBoolean("offline"))place(paper,text("Menunggu sinkronisasi",14,0xff992f19,true),7);
         place(content,paper,8);
         place(content,action("Cetak struk",glyph("sale"),()->printers.choose(receiptLines(sale)),true),8);
         if(cashier) place(content,action("Kembali ke Ringkasan",glyph("home"),()->go("home"),false),8);
-        if(!isStaff()&&writable&&sale.optLong("voidAt")==0)
+        if(!isStaff()&&writable&&!sale.optBoolean("offline")&&sale.optLong("voidAt")==0)
             place(content,action("Batalkan transaksi",0,()->voidSale(sale),false),8);
         if (writable && !cashier && due(sale,book)>0) place(content,action(menuLabelFor("cash","Catat pembayaran kasbon"),0,()->{
             if(requiresPin("cash"))go("cash");else payDebt(sale);
@@ -1291,7 +1655,310 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
             },null);
         });
     }
+    private JSONObject retailView;
+    private boolean retailLoading;
+    private String retailError="";
+    private boolean retailScreen(String key) {
+        return "supplier".equals(key)||"shift".equals(key);
+    }
+
+    private void loadRetail(){
+        if(retailLoading || !MerchantConnectivity.isOnline(this))return;
+        retailLoading=true;
+        final String selected=outlet, viewed=screen;
+        worker.execute(()->{
+            try{
+                JSONObject raw=new JSONObject(get(endpoint(selected)+"&retail_view=1"));
+                runOnUiThread(()->{
+                    retailLoading=false;
+                    if(!alive()||!outlet.equals(selected)||!screen.equals(viewed))return;
+                    if(!raw.optBoolean("success")){
+                        retailError=raw.optString("message","Data belum dapat dimuat.");
+                    }else retailView=raw.optJSONObject("retail");
+                    render();
+                });
+            }catch(Exception failure){
+                runOnUiThread(()->{
+                    retailLoading=false;
+                    if(!alive()||!outlet.equals(selected)||!screen.equals(viewed))return;
+                    retailError="Data belum dapat dimuat.";
+                    render();
+                });
+            }
+        });
+    }
+
+    private boolean showRetailLoading(){
+        if(retailView!=null)return false;
+        if(!retailError.isEmpty()){
+            place(content,text(retailError,13,INK,false),6);
+            place(content,action("Coba lagi",0,()->{retailError="";render();},false),6);
+        }else{
+            place(content,text("Memuat data…",13,INK,false),6);
+            loadRetail();
+        }
+        return true;
+    }
+
+    private EditText rupiahField(LinearLayout form,String name){
+        EditText input=field(form,name,"",InputType.TYPE_CLASS_NUMBER);
+        MerchantRupiahInput.attach(input);
+        return input;
+    }
+
+    private long amountRp(EditText input,long minimum,long maximum){
+        String value=entered(input);
+        long amount=value.isEmpty()?0:MerchantRupiahInput.parse(value);
+        if(amount<minimum||amount>maximum)throw new IllegalArgumentException("Periksa nominal rupiah.");
+        return amount;
+    }
+
+    private void retailCommand(String key,JSONObject args){
+        if(!retailAvailable||!writable||pending!=null||busy||offlineSyncing)return;
+        if(!MerchantConnectivity.isOnline(this)){toast("Menu ini memerlukan internet.");return;}
+        if(("shift_close".equals(key)||"shift_open".equals(key))&&hasOfflineQueue()){
+            toast("Sinkronkan transaksi tunai sebelum mengubah shift.");return;
+        }
+        try{
+            args.put("type",key);
+            queueSave(new JSONObject().put("revision",revision).put("request",UUID.randomUUID().toString())
+                    .put("retail",args),()->{retailView=null;retailError="";});
+        }catch(Exception failure){toast(message(failure,"Perubahan belum tersimpan."));}
+    }
+
+    private void retailProductSettings(JSONObject product){
+        LinearLayout form=formBody();
+        Spinner measure=select(form,"Satuan dasar",Arrays.asList(record("pcs","Ecer, pack dan dus"),record("kg","Timbang per kg")));
+        measure.setSelection("kg".equals(product.optString("saleMeasure"))?1:0);
+        LinearLayout packaging=vertical();
+        EditText pack=field(packaging,"Isi pack (pcs)",product.optString("packSize","1"),InputType.TYPE_CLASS_NUMBER);
+        EditText packPrice=field(packaging,"Harga jual per pack (Rp, 0 nonaktif)",product.optString("packPrice","0"),InputType.TYPE_CLASS_NUMBER);
+        EditText box=field(packaging,"Isi dus (pcs)",product.optString("caseSize","1"),InputType.TYPE_CLASS_NUMBER);
+        EditText boxPrice=field(packaging,"Harga jual per dus (Rp, 0 nonaktif)",product.optString("casePrice","0"),InputType.TYPE_CLASS_NUMBER);
+        MerchantRupiahInput.attach(packPrice);MerchantRupiahInput.attach(boxPrice);
+        form.addView(packaging);
+        EditText minimum=field(form,"Stok minimum",product.optString("reorderMin","5"),InputType.TYPE_CLASS_NUMBER);
+        EditText target=field(form,"Target stok",product.optString("reorderTarget","30"),InputType.TYPE_CLASS_NUMBER);
+        EditText supplier=field(form,"Supplier pilihan",product.optString("preferredSupplier"),InputType.TYPE_CLASS_TEXT);
+        measure.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener(){
+            @Override public void onNothingSelected(android.widget.AdapterView<?> parent){}
+            @Override public void onItemSelected(android.widget.AdapterView<?> parent,View view,int position,long id){
+                packaging.setVisibility(position==1?View.GONE:View.VISIBLE);
+                minimum.setHint(position==1?"Stok minimum (gram)":"Stok minimum (pcs)");
+                target.setHint(position==1?"Target stok (gram)":"Target stok (pcs)");
+            }
+        });
+        place(form,text("Untuk produk timbang, isi harga jual per kg di Edit Produk. Stok dasar dicatat dalam gram.",12,INK,false),7);
+        ask("Satuan & stok minimum",form,"Simpan",()->{
+            boolean kg=measure.getSelectedItemPosition()==1;
+            retailCommand("product_settings",new JSONObject().put("product",product.optString("id"))
+                    .put("measure",kg?"kg":"pcs").put("packSize",kg?1:integer(pack,1,999999))
+                    .put("packPrice",kg?0:amountRp(packPrice,0,1000000000))
+                    .put("caseSize",kg?1:integer(box,1,999999)).put("casePrice",kg?0:amountRp(boxPrice,0,1000000000))
+                    .put("minimum",integer(minimum,0,999999)).put("target",integer(target,0,999999))
+                    .put("supplier",entered(supplier)));
+        });
+    }
+
+    private void supplierScreen(){
+        if(showRetailLoading())return;
+        place(content,action("Catat nota barang masuk",R.drawable.ic_merchant_plus,this::purchaseForm,true),7);
+        for(JSONObject note:rows(array(retailView,"purchases"))){
+            String method=note.optString("method");
+            String status="debt".equals(method)&&!note.has("paidAt")?"Utang supplier":"Lunas";
+            item(content,note.optString("supplier")+" · "+rup(note.optLong("total")),
+                    format("dd MMM yyyy HH:mm",note.optLong("at"))+" · "+status+
+                            (note.optString("number").isEmpty()?"":" · Nota "+note.optString("number")),
+                    action("Lihat nota",0,()->showPurchase(note),false));
+        }
+    }
+
+    private void showPurchase(JSONObject note){
+        StringBuilder details=new StringBuilder();
+        for(JSONObject line:rows(array(note,"items"))){
+            details.append(line.optString("name")).append(" · ")
+                    .append(MerchantPosUnits.quantity(line.optInt("qty"),line.optString("unit")))
+                    .append(" · ").append(rup(line.optLong("total"))).append('\n');
+        }
+        details.append("Total ").append(rup(note.optLong("total")));
+        AlertDialog.Builder dialog=new AlertDialog.Builder(this).setTitle(note.optString("supplier"))
+                .setMessage(details.toString()).setNegativeButton("Tutup",null);
+        if("debt".equals(note.optString("method"))&&!note.has("paidAt")) dialog.setPositiveButton("Catat lunas",(d,w)->{
+            new AlertDialog.Builder(this).setTitle("Metode pelunasan supplier")
+                    .setItems(new String[]{"Tunai","Transfer"},(choice,index)->retailCommand("supplier_paid",
+                            supplierPayment(note.optString("id"),index==0?"cash":"transfer")))
+                    .setNegativeButton("Batal",null).show();
+        });
+        dialog.show();
+    }
+
+    private JSONObject supplierPayment(String id,String mode){
+        JSONObject payment=new JSONObject();
+        put(payment,"purchase",id); put(payment,"method",mode); return payment;
+    }
+
+    private void purchaseForm(){
+        List<JSONObject> products=rows(array(book,"products"));
+        if(products.isEmpty()){toast("Tambah produk Kasir sebelum mencatat nota supplier.");return;}
+        LinearLayout form=formBody();
+        EditText supplier=field(form,"Nama supplier","",InputType.TYPE_CLASS_TEXT);
+        EditText number=field(form,"Nomor nota (opsional)","",InputType.TYPE_CLASS_TEXT);
+        List<JSONObject> methods=Arrays.asList(record("cash","Lunas · Tunai"),record("transfer","Lunas · Transfer"),record("debt","Utang supplier"));
+        Spinner method=select(form,"Cara bayar",methods);
+        LinearLayout lines=vertical();form.addView(lines);
+        List<PurchaseInput> input=new ArrayList<>();
+        Runnable addLine=()->{
+            if(input.size()>=80){toast("Maksimal 80 produk per nota.");return;}
+            PurchaseInput row=new PurchaseInput(lines,products,input);
+            input.add(row);
+        };
+        addLine.run();
+        place(form,action("Tambah barang",0,addLine,false),6);
+        ask("Nota barang masuk",form,"Simpan nota",()->{
+            if(input.isEmpty())throw new IllegalArgumentException("Tambahkan barang.");
+            JSONArray values=new JSONArray();
+            for(PurchaseInput row:input)values.put(row.value());
+            retailCommand("purchase",new JSONObject().put("supplier",required(supplier)).put("number",entered(number))
+                    .put("method",selected(methods,method).optString("id")).put("lines",values));
+        });
+    }
+
+    private final class PurchaseInput {
+        private final List<JSONObject> products;
+        private final List<JSONObject> units=new ArrayList<>();
+        private final Spinner product, unit;
+        private final EditText quantity, cost;
+
+        PurchaseInput(LinearLayout host,List<JSONObject> products,List<PurchaseInput> inputs){
+            this.products=products;
+            LinearLayout group=card();
+            product=select(group,"Produk",products);
+            unit=new Spinner(MerchantPosActivity.this);
+            group.addView(unit);
+            quantity=field(group,"Jumlah","",InputType.TYPE_CLASS_NUMBER|InputType.TYPE_NUMBER_FLAG_DECIMAL);
+            cost=rupiahField(group,"Harga beli per satuan (Rp)");
+            place(group,action("Hapus baris",0,()->{inputs.remove(this);host.removeView(group);},false),4);
+            place(host,group,7);
+            updateUnits();
+            product.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener(){
+                @Override public void onNothingSelected(android.widget.AdapterView<?> parent){}
+                @Override public void onItemSelected(android.widget.AdapterView<?> parent,View view,int position,long id){updateUnits();}
+            });
+        }
+
+        private void updateUnits(){
+            JSONObject row=selected(products,product);
+            units.clear();
+            boolean kg="kg".equals(row.optString("saleMeasure"));
+            units.add(record(kg?"kg":"pcs",kg?"Kg":"Pcs"));
+            if(!kg){
+                if(row.optInt("packSize",1)>1)units.add(record("pack","Pack · "+row.optInt("packSize")+" pcs"));
+                if(row.optInt("caseSize",1)>1)units.add(record("dus","Dus · "+row.optInt("caseSize")+" pcs"));
+            }
+            String[] names=units.stream().map(item->label(item,"")).toArray(String[]::new);
+            unit.setAdapter(new ArrayAdapter<>(MerchantPosActivity.this,android.R.layout.simple_spinner_dropdown_item,names));
+            quantity.setHint(kg?"Berat dalam kg":"Jumlah");
+        }
+
+        JSONObject value() throws Exception {
+            String mode=selected(units,unit).optString("id");
+            return new JSONObject().put("id",selected(products,product).optString("id")).put("unit",mode)
+                    .put("qty","kg".equals(mode)?MerchantPosUnits.grams(entered(quantity)):integer(quantity,1,999999))
+                    .put("cost",amountRp(cost,1,1000000000));
+        }
+    }
+
+    private void reorderScreen(){
+        List<JSONObject> products=rows(array(book,"products"));
+        products.sort(Comparator.comparing(row->row.optString("preferredSupplier"),String.CASE_INSENSITIVE_ORDER));
+        StringBuilder list=new StringBuilder();
+        for(JSONObject product:products){
+            boolean kg="kg".equals(product.optString("saleMeasure"));
+            int onHand=product.optInt("stock"), minimum=product.optInt("reorderMin",kg?500:5);
+            int target=product.optInt("reorderTarget",kg?3000:30);
+            if(onHand>minimum||onHand>=target)continue;
+            int need=target-onHand;
+            int box=product.optInt("caseSize",1), pack=product.optInt("packSize",1);
+            String suggestion;
+            if(!kg&&box>1&&need>=box) suggestion=packageSuggestion(need,box,"dus");
+            else if(!kg&&pack>1&&need>=pack) suggestion=packageSuggestion(need,pack,"pack");
+            else suggestion=MerchantPosUnits.quantity(need,kg?"kg":"pcs");
+            String name=label(product,"Produk"), supplier=product.optString("preferredSupplier");
+            String subtitle=stock(product)+" · Target "+MerchantPosUnits.quantity(target,kg?"kg":"pcs")
+                    +"\nBeli "+suggestion+(supplier.isEmpty()?"":" · "+supplier);
+            item(content,name,subtitle,action("Atur target",0,()->retailProductSettings(product),false));
+            list.append(name).append(" — ").append(suggestion);
+            if(!supplier.isEmpty())list.append(" · ").append(supplier);
+            list.append('\n');
+        }
+        if(list.length()==0)place(content,text("Belum ada barang di bawah target belanja.",13,INK,false),7);
+        else place(content,action("Salin daftar belanja",0,()->copyRetailText("Belanja ulang",list.toString()),true),8);
+    }
+
+    private String packageSuggestion(int need,int size,String unit){
+        int count=need/size, rest=need%size;
+        return count+" "+unit+(rest==0?"":" + "+rest+" pcs");
+    }
+
+    private void copyRetailText(String title,String value){
+        android.content.ClipboardManager clipboard=getSystemService(android.content.ClipboardManager.class);
+        if(clipboard!=null){clipboard.setPrimaryClip(android.content.ClipData.newPlainText(title,value));toast("Daftar disalin.");}
+    }
+
+    private void shiftScreen(){
+        if(showRetailLoading())return;
+        JSONObject shift=retailView.optJSONObject("shift");
+        if(shift==null){
+            place(content,action("Buka kasir",0,()->{
+                LinearLayout form=formBody();EditText opening=rupiahField(form,"Modal awal tunai (Rp)");
+                ask("Buka shift",form,"Buka kasir",()->retailCommand("shift_open",
+                        new JSONObject().put("opening",amountRp(opening,0,100000000000L))));
+            },true),7);
+        }else if(shift.optBoolean("other")){
+            place(content,text("Shift aktif milik petugas lain.",14,INK,false),7);
+        }else{
+            JSONObject cash=retailView.optJSONObject("cash");
+            if(cash==null)cash=new JSONObject();
+            long opening=shift.optLong("opening");
+            long expected=opening+cash.optLong("cash")+cash.optLong("payments")
+                    -cash.optLong("refunds")-cash.optLong("expenses")-cash.optLong("purchases");
+            item(content,shift.optString("operator"),"Dibuka "+format("dd MMM HH:mm",shift.optLong("openedAt")),null);
+            place(content,metric("Modal awal",rup(opening),glyph("cash")),7);
+            place(content,metric("Saldo yang seharusnya",rup(expected),glyph("cash")),7);
+            place(content,metric("Pembayaran supplier tunai",rup(cash.optLong("purchases")),0),7);
+            place(content,action("Segarkan saldo",0,()->{retailView=null;retailError="";render();},false),6);
+            place(content,action("Hitung dan tutup kasir",0,()->{
+                LinearLayout form=formBody();
+                EditText counted=rupiahField(form,"Jumlah uang fisik (Rp)");
+                TextView difference=text("Masukkan jumlah uang fisik.",13,INK,true);
+                place(form,difference,6);
+                counted.addTextChangedListener(new android.text.TextWatcher(){
+                    public void beforeTextChanged(CharSequence value,int start,int count,int after){}
+                    public void onTextChanged(CharSequence value,int start,int before,int count){
+                        try{difference.setText("Selisih "+rup(amountRp(counted,0,100000000000L)-expected));}
+                        catch(Exception invalid){difference.setText("Periksa nominal.");}
+                    }
+                    public void afterTextChanged(android.text.Editable value){}
+                });
+                ask("Tutup shift",form,"Catat hasil",()->{
+                    if(entered(counted).isEmpty())throw new IllegalArgumentException("Isi uang fisik, termasuk jika Rp 0.");
+                    retailCommand("shift_close",new JSONObject().put("shift",shift.optString("id"))
+                            .put("actual",amountRp(counted,0,100000000000L)).put("expected",expected));
+                });
+            },true),7);
+        }
+        for(JSONObject closure:rows(array(retailView,"closures"))){
+            item(content,"Selisih "+rup(closure.optLong("difference"))+" · "+closure.optString("operator"),
+                    format("dd MMM HH:mm",closure.optLong("closedAt"))+" · Ditutup "+closure.optString("closedBy")
+                            +"\nSistem "+rup(closure.optLong("expected"))+" · Fisik "+rup(closure.optLong("actual")),null);
+        }
+    }
+
     private void products() {
+        if(retailAvailable&&!isStaff()){
+            LinearLayout shortcuts=horizontal();tile(shortcuts,"supplier",0);tile(shortcuts,"reorder",7);
+            place(content,shortcuts,6);
+        }
         place(content,action("Scan barcode produk",R.drawable.ic_merchant_search,this::scan,true),8);
         LinearLayout merchant=card(), header=horizontal(), info=vertical();
         info.addView(text("Menu Merchant",17,INK,true));place(info,text("Sinkron dari Merchant",12,0xff43526a,false),3);
@@ -1363,7 +2030,7 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         LinearLayout details=vertical();
         weight(line,details,8);
         details.addView(text(label(product,"Produk"),15,INK,true));
-        place(details,text(rup(product.optLong("price")),14,ACCENT,true),3);
+        place(details,text(rup(product.optLong("price"))+("kg".equals(product.optString("saleMeasure"))?" / kg":""),14,ACCENT,true),3);
         boolean inStock=!product.isNull("stock")&&product.optLong("stock")>0;
         place(details,text(stock(product),12,inStock?0xff167844:0xff43526a,false),3);
         String reason=product.optString("reason");
@@ -1384,11 +2051,14 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
             int packUnits=product.optInt("packSize",1);
             if(packUnits>1)place(details,text("1 pack/dus = "+packUnits+" pcs",12,0xff43526a,false),3);
             if(unit!=null)place(details,text("Modal stok "+rup(MerchantPosCost.valuation(unit,product.optLong("stock")))+
-                    " · Rp "+unit.stripTrailingZeros().toPlainString()+"/pcs",12,0xff43526a,false),3);
+                    " · Rp "+unit.stripTrailingZeros().toPlainString()+("kg".equals(product.optString("saleMeasure"))?"/gram":"/pcs"),12,0xff43526a,false),3);
             place(details,text("Pajak "+NumberFormat.getNumberInstance(new Locale("id","ID")).format(product.optDouble("tax",0))+"%",12,0xff43526a,false),3);
             LinearLayout actions=horizontal();
             weight(actions,action("Edit",0,()->openProduct(product),Color.WHITE,ACCENT,ACCENT,44),0);
-            weight(actions,action("Resep",0,()->recipe(product),Color.WHITE,ACCENT,ACCENT,44),6);
+            if(!"kg".equals(product.optString("saleMeasure")))
+                weight(actions,action("Resep",0,()->recipe(product),Color.WHITE,ACCENT,ACCENT,44),6);
+            if(!isStaff()&&retailAvailable)
+                place(details,action("Satuan & stok minimum",0,()->retailProductSettings(product),false),5);
             place(details,actions,5);
         }
         return line;
@@ -1546,6 +2216,8 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         });
     }
     private void cash() {
+        if(writable&&retailAvailable&&!isStaff())
+            place(content,action("Buka atau tutup shift",glyph("cash"),()->go("shift"),false),7);
         String date=day(System.currentTimeMillis());long cash=0, refunds=0;
         for (JSONObject sale:rows(array(book,"sales"))) {
             String method=sale.optString("method");
@@ -1688,6 +2360,10 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
                 .putExtra("outlet",outlet).putExtra("staff_key",key).putExtra("staff_name",staffName).putExtra("pos_grant",grant));
     }
     private boolean requiresPin(String screen){
+        if("supplier".equals(screen)||"reorder".equals(screen)||("shift".equals(screen)&&!isStaff())){
+            boolean locked=lockedMenus.contains("products")||lockedMenus.contains("finance");
+            return locked&&!MerchantPosAccess.valid(grant);
+        }
         return lockedMenus.contains(MerchantPosAccess.category(screen))&&!MerchantPosAccess.valid(grant);
     }
     private String menuLabel(String key){return menuLabelFor(key,titleOf(key));}
@@ -1938,7 +2614,8 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         }
         if (!"sale".equals(screen)||book==null||busy||pending!=null) return;
         for (JSONObject product:productsList()) if (!value.isEmpty()&&value.equals(product.optString("barcode"))) {
-            add(product.optString("id"),1,fromScanner);
+            if("kg".equals(product.optString("saleMeasure")))weigh(MerchantPosUnits.key(product.optString("id"),"kg"),fromScanner);
+            else add(product.optString("id"),1,fromScanner);
             return;
         }
         if (fromScanner) toast("Barcode belum terdaftar.");

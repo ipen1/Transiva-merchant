@@ -85,12 +85,13 @@ public final class MerchantPosProductActivity extends MerchantBaseActivity {
         barcode=entry("Barcode",original.optString("barcode"),InputType.TYPE_CLASS_TEXT,80);
         barcodeRow.addView(barcode,new LinearLayout.LayoutParams(0,-2,1));
         Button scan=outlineBtn("Scan");scan.setOnClickListener(v->MerchantPosScanActivity.launch(this));barcodeRow.addView(scan,new LinearLayout.LayoutParams(dp(80),-2));details.addView(barcodeRow);
-        price=field(details,"Harga jual (Rp)",original.optString("price"),InputType.TYPE_CLASS_NUMBER,14);
+        boolean weighed="kg".equals(original.optString("saleMeasure"));
+        price=field(details,weighed?"Harga jual per kg (Rp)":"Harga jual (Rp)",original.optString("price"),InputType.TYPE_CLASS_NUMBER,14);
         LinearLayout amounts=new LinearLayout(this), stockColumn=column(), taxColumn=column();
         amounts.addView(stockColumn,new LinearLayout.LayoutParams(0,-2,1));
         LinearLayout.LayoutParams right=new LinearLayout.LayoutParams(0,-2,1);right.setMarginStart(dp(8));amounts.addView(taxColumn,right);
         details.addView(amounts);
-        stock=field(stockColumn,"Stok unit",original.has("stock")?Long.toString(original.optLong("stock")):"0",InputType.TYPE_CLASS_NUMBER,6);
+        stock=field(stockColumn,weighed?"Stok (gram)":"Stok unit",original.has("stock")?Long.toString(original.optLong("stock")):"0",InputType.TYPE_CLASS_NUMBER,6);
         tax=field(taxColumn,"Pajak (%)",original.optString("tax","0"),InputType.TYPE_CLASS_NUMBER|InputType.TYPE_NUMBER_FLAG_DECIMAL,6);
         discount=field(details,"Diskon produk Kasir (%)",original.optString("posDiscount","0"),InputType.TYPE_CLASS_NUMBER|InputType.TYPE_NUMBER_FLAG_DECIMAL,6);
         expiry=state!=null?state.getString("expiry",""):original.optString("expiresOn","");
@@ -129,6 +130,14 @@ public final class MerchantPosProductActivity extends MerchantBaseActivity {
             public void onItemSelected(android.widget.AdapterView<?> parent,android.view.View row,int position,long id){refreshStock();}
         });
         MerchantRupiahInput.attach(price);MerchantRupiahInput.attach(cost);
+        if(weighed){
+            inventory.setVisibility(View.GONE);
+            packSize.setText("1");
+            packs.setText("0");
+            cost.setText("");
+            stockUnit.setSelection(0);
+            purchaseUnit.setSelection(0);
+        }
         refreshStock();showPhoto();save.setOnClickListener(v->submit());
     }
     private Spinner units(LinearLayout parent,String label){

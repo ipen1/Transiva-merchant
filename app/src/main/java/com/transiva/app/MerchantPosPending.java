@@ -18,9 +18,13 @@ final class MerchantPosPending {
     private final AtomicFile file;
 
     MerchantPosPending(Context context,String userId,String username,boolean staff) {
+        this(context,userId,username,staff,"pos-pending-");
+    }
+
+    MerchantPosPending(Context context,String userId,String username,boolean staff,String prefix) {
         String account=UUID.nameUUIDFromBytes((userId+":"+staff+":"+username)
                 .getBytes(StandardCharsets.UTF_8)).toString();
-        file=new AtomicFile(new File(context.getNoBackupFilesDir(),"pos-pending-"+account));
+        file=new AtomicFile(new File(context.getNoBackupFilesDir(),prefix+account));
     }
 
     JSONObject read() throws IOException,JSONException {

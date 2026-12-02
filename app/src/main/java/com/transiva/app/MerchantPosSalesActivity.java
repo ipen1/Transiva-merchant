@@ -231,8 +231,8 @@ public final class MerchantPosSalesActivity extends MerchantBaseActivity impleme
                 .append("Metode: ").append(sale.optString("method").toUpperCase(Locale.ROOT)).append('\n');
         JSONArray lines=sale.optJSONArray("items");
         if(lines!=null)for(int i=0;i<lines.length();i++){
-            JSONObject item=lines.optJSONObject(i);if(item!=null)info.append(item.optInt("qty")).append(" × ").append(item.optString("name")).append(" · ")
-                    .append(money(item.optInt("qty")*item.optLong("price"))).append('\n');
+            JSONObject item=lines.optJSONObject(i);if(item!=null)info.append(MerchantPosUnits.quantity(item)).append(" × ").append(item.optString("name")).append(" · ")
+                    .append(money(MerchantPosUnits.gross(item))).append('\n');
         }
         info.append("\nTotal ").append(money(sale.optLong("total")));
         if(sale.optLong("voidAt")>0)info.append("\nDibatalkan · ").append(sale.optString("voidReason"));
