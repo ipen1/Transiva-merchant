@@ -8,6 +8,7 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.text.InputType;
 import android.view.Gravity;
+import android.view.View;
 import android.widget.*;
 import androidx.exifinterface.media.ExifInterface;
 import com.google.zxing.integration.android.IntentIntegrator;
