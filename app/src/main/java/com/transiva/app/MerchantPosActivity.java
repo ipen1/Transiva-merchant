@@ -46,6 +46,8 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
     private ScrollView scroll;
     private JSONArray branches=new JSONArray(), catalog=new JSONArray();
     private JSONObject book, plan, pending;
+    private JSONArray cashierSales;
+    private int cashierHistoryLimit=8;
     private Runnable afterSave;
     private MerchantPosPending pendingStore;
     private boolean torchRequested;
@@ -193,6 +195,7 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
                     if (!outlet.isEmpty()&&!outlet.equals(selected)) cart.clear();
                     outlet=selected;
                     book=normalize(result.optJSONObject("book"));
+                    cashierSales=result.optJSONArray("cashier_sales");
                     plan=result.optJSONObject("plan");
                     catalog=array(result,"catalog");
                     revision=result.optInt("revision");
@@ -289,6 +292,7 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
                         return;
                     }
                     recentReceipt=result.optJSONObject("receipt");
+                    if(result.has("cashier_sales")) cashierSales=result.optJSONArray("cashier_sales");
                     JSONObject authoritative=result.optJSONObject("book");
                     book=authoritative==null?book:normalize(authoritative);
                     revision=result.optInt("revision");
@@ -550,7 +554,7 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
     @Override public void onBackPressed() {
         if (overlay!=null) closeDrawer();
         else if (busy || pending!=null) toast("Selesaikan penyimpanan terlebih dahulu.");
-        else if ("receipt".equals(screen)) go("history");
+        else if ("receipt".equals(screen)) go(staffRole(MerchantAccounts.CASHIER)?"home":"history");
         else if (!"home".equals(screen) && book!=null) go("home");
         else exit();
     }
@@ -596,10 +600,89 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         for (JSONObject payment:rows(array(data,"payments"))) if (sale.optString("id").equals(payment.optString("sale"))) amount-=payment.optLong("amount");
         return Math.max(0,amount);
     }
+    private void cashierHome() {
+        LinearLayout start=(LinearLayout)action("Mulai Transaksi",glyph("sale"),()->go("sale"),
+                ACCENT,Color.WHITE,ACCENT,74);
+        GradientDrawable fill=new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{0xff083688,0xff0963dc,0xff0a6bea});
+        fill.setCornerRadius(dp(16));
+        start.setBackground(new RippleDrawable(ColorStateList.valueOf(0x33ffffff),fill,null));
+        start.setGravity(Gravity.CENTER);
+        start.setElevation(dp(2));
+        TextView caption=(TextView)start.getChildAt(1);
+        caption.setTextSize(19);
+        caption.setLayoutParams(new LinearLayout.LayoutParams(-2,-2));
+        place(content,start,10);
+
+        LinearLayout heading=horizontal();
+        weight(heading,text("Transaksi saya",17,INK,true),0);
+        heading.addView(action("Segarkan",R.drawable.ic_merchant_refresh,()->load(false),
+                Color.WHITE,ACCENT,0xffa8c6eb,44),new LinearLayout.LayoutParams(-2,-2));
+        place(content,heading,16);
+
+        if(cashierSales==null || cashierSales.length()==0){
+            LinearLayout empty=card();
+            empty.addView(text(cashierSales==null?"Riwayat transaksi belum tersedia dari server."
+                    :"Belum ada transaksi tersimpan.",13,0xff43526a,false));
+            place(content,empty,6);
+            return;
+        }
+        for(int i=0;i<Math.min(cashierHistoryLimit,cashierSales.length());i++){
+            JSONObject sale=cashierSales.optJSONObject(i);
+            if(sale!=null) place(content,cashierSaleRow(sale),6);
+        }
+        if(cashierSales.length()>cashierHistoryLimit){
+            place(content,action("Lihat transaksi lainnya",0,()->{
+                cashierHistoryLimit+=8;
+                int position=scroll.getScrollY();
+                render();
+                ScrollView restored=scroll;
+                restored.post(()->restored.scrollTo(0,position));
+            },false),8);
+        }
+        if(cashierSales.length()>=30) place(content,text("Menampilkan hingga 30 transaksi terakhir.",12,0xff43526a,false),8);
+    }
+
+    private View cashierSaleRow(JSONObject sale) {
+        String when=format("dd MMM · HH:mm",sale.optLong("at"));
+        String method=paymentName(sale.optString("method"));
+        String total=rup(sale.optLong("total"));
+        LinearLayout row=horizontal();
+        pad(row,10,7);
+        row.setMinimumHeight(dp(52));
+        row.setBackground(new RippleDrawable(ColorStateList.valueOf(0x2572a6fc),
+                stroke(Color.WHITE,LINE,dp(10)),null));
+        ImageView receiptIcon=icon(glyph("sale"),ACCENT);
+        receiptIcon.setBackground(round(0xffe7f2ff,dp(8)));
+        pad(receiptIcon,7,7);
+        row.addView(receiptIcon,new LinearLayout.LayoutParams(dp(34),dp(34)));
+        LinearLayout detail=vertical();
+        detail.addView(text(method,14,INK,true));
+        place(detail,text(when,12,0xff43526a,false),3);
+        weight(row,detail,8);
+        TextView amount=text(total,14,ACCENT,true);
+        amount.setGravity(Gravity.END);
+        amount.setMaxWidth(dp(130));
+        row.addView(amount);
+        row.addView(icon(R.drawable.ic_merchant_chevron,ACCENT),new LinearLayout.LayoutParams(dp(16),dp(16)));
+        row.setContentDescription(method+", "+when+", "+total+". Buka struk");
+        row.setOnClickListener(v->{receipt=sale.optString("id");go("receipt");});
+        row.setFocusable(true);
+        return row;
+    }
+
+    private String paymentName(String mode) {
+        switch(mode){
+            case "cash": return "Tunai";
+            case "debt": return "Kasbon";
+            case "qris": return "QRIS";
+            default: return "Pembayaran";
+        }
+    }
+
     private void home() {
         if (staffRole(MerchantAccounts.CASHIER)) {
-            place(content,text("Siap melayani pelanggan",18,INK,true),8);
-            place(content,action("Mulai Transaksi",glyph("sale"),()->go("sale"),true),8);
+            cashierHome();
             return;
         }
         String now=day(System.currentTimeMillis());
@@ -761,22 +844,53 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
             LinearLayout wrapper=card();LinearLayout line=productLine(row,linked,false);
             int qty=cart.quantity(id);
             if (qty>0 || canSell(row,1)) {
-                LinearLayout countBox=horizontal();
-                if (qty>0) {
-                    countBox.addView(quantityButton("−","Kurangi "+label(row,"produk"),()->add(id,-1),true));
-                    TextView countLabel=text(Integer.toString(qty),13,INK,true);pad(countLabel,4,0);countBox.addView(countLabel);
-                }
-                countBox.addView(quantityButton("+","Tambah "+label(row,"produk"),()->add(id,1),canSell(row,qty+1)));
-                line.addView(countBox);
-            }
-            wrapper.addView(line);place(results,wrapper,7);
+                attachQuantity(wrapper,line,row,id,qty);
+            } else wrapper.addView(line);
+            place(results,wrapper,7);
         }
         if (count==0) place(results,text("Produk belum ditemukan.",13,INK,false),9);
     }
-    private View quantityButton(String symbol,String description,Runnable click,boolean enabled) {
-        View result=action(symbol,0,click,Color.WHITE,ACCENT,LINE,44);
-        result.setLayoutParams(new LinearLayout.LayoutParams(dp(44),-2));result.setContentDescription(description);
-        result.setEnabled(enabled);result.setAlpha(enabled?1f:.48f);return result;
+    private void attachQuantity(LinearLayout wrapper,LinearLayout line,JSONObject product,String id,int quantity) {
+        LinearLayout controls=horizontal();
+        String name=label(product,"produk");
+        if(quantity>0){
+            controls.addView(quantityButton(false,"Kurangi "+name,()->add(id,-1),true));
+            TextView count=text(Integer.toString(quantity),15,INK,true);
+            count.setGravity(Gravity.CENTER);
+            count.setMinWidth(dp(32));
+            pad(count,4,0);
+            controls.addView(count,new LinearLayout.LayoutParams(-2,-2));
+        }
+        controls.addView(quantityButton(true,"Tambah "+name,()->add(id,1),canSell(product,quantity+1)));
+        boolean stack=screenWidthDp()<345 || getResources().getConfiguration().fontScale>1.25f || quantity>=10000;
+        wrapper.addView(line);
+        if(stack){
+            LinearLayout.LayoutParams position=new LinearLayout.LayoutParams(-2,-2);
+            position.gravity=Gravity.END;
+            position.topMargin=dp(4);
+            wrapper.addView(controls,position);
+        }else line.addView(controls);
+    }
+
+    private View quantityButton(boolean increase,String description,Runnable click,boolean enabled) {
+        int background=enabled?(increase?0xffe5f1ff:0xfffff0eb):0xfff0f3f7;
+        int border=enabled?(increase?0xff4182d0:0xffcc765d):0xffbdc7d4;
+        int color=enabled?(increase?0xff064a9d:0xff992f19):0xff637186;
+        TextView button=text(increase?"+":"−",23,color,true);
+        button.setGravity(Gravity.CENTER);
+        button.setLayoutParams(new LinearLayout.LayoutParams(dp(46),dp(46)));
+        button.setBackground(new RippleDrawable(ColorStateList.valueOf(0x2572a6fc),stroke(background,border,dp(10)),null));
+        button.setContentDescription(description);
+        button.setOnClickListener(v->click.run());
+        button.setFocusable(true);
+        button.setEnabled(enabled);
+        ViewCompat.setAccessibilityDelegate(button,new androidx.core.view.AccessibilityDelegateCompat(){
+            @Override public void onInitializeAccessibilityNodeInfo(View host,androidx.core.view.accessibility.AccessibilityNodeInfoCompat info){
+                super.onInitializeAccessibilityNodeInfo(host,info);
+                info.setClassName(Button.class.getName());
+            }
+        });
+        return button;
     }
     private Spinner select(LinearLayout form,String title,List<JSONObject> options) {
         TextView caption=text(title,13,INK,true);place(form,caption,8);
@@ -896,14 +1010,18 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         if ("cash".equals(sale.optString("method"))) {
             lines.add("Uang diterima "+rup(sale.optLong("cash")));lines.add("Kembalian "+rup(sale.optLong("cash")-sale.optLong("total")));
         }
-        if ("debt".equals(sale.optString("method"))) lines.add("Sisa kasbon "+rup(due(sale,book)));
+        if ("debt".equals(sale.optString("method")) && !staffRole(MerchantAccounts.CASHIER))
+            lines.add("Sisa kasbon "+rup(due(sale,book)));
         if (!sale.optString("reference").isEmpty()) lines.add("Ref. QRIS "+sale.optString("reference"));
         return lines;
     }
     private void receipt() {
-        JSONObject saved=find(array(book,"sales"),"id",receipt);
+        boolean cashier=staffRole(MerchantAccounts.CASHIER);
+        JSONObject saved=cashier
+                ? find(cashierSales==null?new JSONArray():cashierSales,"id",receipt)
+                : find(array(book,"sales"),"id",receipt);
         if(saved==null&&recentReceipt!=null&&receipt.equals(recentReceipt.optString("id")))saved=recentReceipt;
-        if(saved==null){place(content,text("Buka riwayat setelah memasukkan PIN.",13,INK,false),8);return;}
+        if(saved==null){place(content,text(cashier?"Struk belum tersedia.":"Buka riwayat setelah memasukkan PIN.",13,INK,false),8);return;}
         final JSONObject sale=saved;
         LinearLayout paper=card(), hero=horizontal(), summary=vertical();
         hero.setBackground(round(0xffe7f1ff,dp(10)));pad(hero,12,10);
@@ -911,7 +1029,7 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         place(summary,text(rup(sale.optLong("total")),28,INK,true),4);
         weight(hero,summary,0);
         String mode=sale.optString("method");
-        TextView method=text("cash".equals(mode)?"Tunai":"debt".equals(mode)?"Kasbon":"QRIS",13,Color.WHITE,true);
+        TextView method=text(paymentName(mode),13,Color.WHITE,true);
         pad(method,9,5);method.setBackground(round(ACCENT,dp(20)));hero.addView(method);
         paper.addView(hero);
         place(paper,text(sale.optString("outlet"),18,INK,true),10);
@@ -947,11 +1065,12 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         if("cash".equals(mode)){
             receiptRow(paper,"Uang diterima",rup(sale.optLong("cash")),false);
             receiptRow(paper,"Kembalian",rup(sale.optLong("cash")-sale.optLong("total")),true);
-        } else if("debt".equals(mode)) receiptRow(paper,"Sisa kasbon",rup(due(sale,book)),true);
+        } else if("debt".equals(mode)&&!cashier) receiptRow(paper,"Sisa kasbon",rup(due(sale,book)),true);
         else if(!sale.optString("reference").isEmpty()) receiptRow(paper,"Ref. QRIS",sale.optString("reference"),false);
         place(content,paper,8);
         place(content,action("Cetak struk",glyph("sale"),()->printers.choose(receiptLines(sale)),true),8);
-        if (due(sale,book)>0) place(content,action(menuLabelFor("cash","Catat pembayaran kasbon"),0,()->{
+        if(cashier) place(content,action("Kembali ke Ringkasan",glyph("home"),()->go("home"),false),8);
+        if (!cashier && due(sale,book)>0) place(content,action(menuLabelFor("cash","Catat pembayaran kasbon"),0,()->{
             if(requiresPin("cash"))go("cash");else payDebt(sale);
         },false),7);
     }
@@ -1566,11 +1685,8 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         for(Map.Entry<String,Integer> entry:cart.items().entrySet()){
             String id=entry.getKey();int quantity=entry.getValue();JSONObject product=product(book,id);if(product==null)continue;
             LinearLayout card=card(), row=productLine(product,id.startsWith("menu:"),false);
-            LinearLayout controls=horizontal();
-            controls.addView(quantityButton("−","Kurangi "+label(product,"produk"),()->add(id,-1),true));
-            TextView count=text(Integer.toString(quantity),14,INK,true);pad(count,4,0);controls.addView(count);
-            controls.addView(quantityButton("+","Tambah "+label(product,"produk"),()->add(id,1),canSell(product,quantity+1)));
-            row.addView(controls);card.addView(row);place(list,card,5);
+            attachQuantity(card,row,product,id,quantity);
+            place(list,card,5);
         }
     }
     @Override public boolean dispatchKeyEvent(android.view.KeyEvent event){
