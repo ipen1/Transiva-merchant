@@ -3,9 +3,9 @@ package com.transiva.app;
 import org.json.JSONObject;
 
 final class MerchantPosCategory {
-    static final String[] CODES = {"", "food", "fashion", "beauty", "retail", "elektronik", "otomotif", "atk", "sport"};
+    static final String[] CODES = {"", "food", "fashion", "beauty", "retail", "elektronik", "otomotif", "atk", "sport", "kesehatan"};
     static final String[] LABELS = {"Belum dikategorikan", "Makanan & Minuman", "Fashion", "Beauty", "Retail",
-            "Elektronik", "Otomotif", "ATK", "Sport"};
+            "Elektronik", "Otomotif", "ATK", "Sport", "Kesehatan"};
 
     private MerchantPosCategory() {}
 
