@@ -35,6 +35,10 @@
         <activity android:name=".MerchantTransAssistantActivity" android:exported="false" android:windowSoftInputMode="adjustResize"/>
         <activity android:name=".PinActivity" android:exported="false"/>
         <activity android:name=".MerchantPosScanActivity" android:screenOrientation="fullSensor" android:exported="false"/>
+        <provider android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.posphotos" android:exported="false" android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/pos_camera_paths"/>
+        </provider>
         <activity android:name=".MerchantPosProductActivity" android:exported="false" android:windowSoftInputMode="adjustResize"/>
         <activity android:name=".MerchantPosCheckoutActivity" android:exported="false" android:windowSoftInputMode="adjustResize"/>
         <activity android:name=".MerchantPosSalesActivity" android:exported="false"/>
