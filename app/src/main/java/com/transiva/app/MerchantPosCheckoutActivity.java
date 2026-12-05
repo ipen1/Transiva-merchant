@@ -13,7 +13,7 @@ public final class MerchantPosCheckoutActivity extends MerchantBaseActivity {
     static final String DATA="checkout_data", SALE="checkout_sale";
     private static final int BLUE=0xff0756c7;
     private JSONObject data;
-    private LinearLayout form, payment;
+    private LinearLayout form, payment, checkoutColumn;
     private TextView totalValue,change,subtotalValue,discountValue,taxValue,pointsValue;
     private LinearLayout methods;
     private int paymentMethod;
@@ -50,7 +50,22 @@ public final class MerchantPosCheckoutActivity extends MerchantBaseActivity {
                 startActivity(new Intent(this,MerchantOrdersActivity.class)
                     .putExtra(MerchantBaseActivity.EXTRA_BRANCH,outlet).putExtra("pos_outlet_filter",Integer.parseInt(outlet)));
             }catch(NumberFormatException ignored){toast("Outlet tidak valid.");}
-        });form.addView(incoming);
+        });if(!data.optBoolean("offline"))form.addView(incoming);
+        LinearLayout layout=new LinearLayout(this);
+        boolean wide=screenWidthDp()>=760;
+        layout.setOrientation(wide?LinearLayout.HORIZONTAL:LinearLayout.VERTICAL);
+        form.addView(layout);
+        LinearLayout itemsColumn=column();
+        checkoutColumn=column();
+        if(wide){
+            layout.addView(itemsColumn,new LinearLayout.LayoutParams(0,-2,1f));
+            LinearLayout.LayoutParams paymentColumn=new LinearLayout.LayoutParams(0,-2,1f);
+            paymentColumn.setMarginStart(dp(12));
+            layout.addView(checkoutColumn,paymentColumn);
+        }else{
+            layout.addView(itemsColumn);
+            layout.addView(checkoutColumn);
+        }
         LinearLayout items=card();items.addView(title("Ringkasan belanja"));
         for (int i=0;i<lines.length();i++) {
             JSONObject line=lines.optJSONObject(i);if(line==null)continue;
@@ -64,7 +79,9 @@ public final class MerchantPosCheckoutActivity extends MerchantBaseActivity {
             if(source!=null)com.bumptech.glide.Glide.with(this).load(source).placeholder(R.drawable.ic_merchant_package).centerCrop().into(photo);
             LinearLayout info=column();info.setPadding(dp(7),0,dp(4),0);
             info.addView(tv(line.optString("name"),15,NAVY,true));
-            info.addView(sub(MerchantPosUnits.quantity(line)+" × "+money(line.optLong("price"))));
+            long base=MerchantPosUnits.gross(line.optInt("qty"),line.optLong("price"),line.optString("unit","pcs"));
+            String rate=MerchantPosUnits.gross(line)<base?" · Harga beli banyak":" × "+money(line.optLong("price"));
+            info.addView(sub(MerchantPosUnits.quantity(line)+rate));
             row.addView(info,new LinearLayout.LayoutParams(0,-2,1));
             row.addView(tv(money(MerchantPosUnits.gross(line)),14,NAVY,true));items.addView(row);
             CheckBox discount=null;TextView reduction=null;
@@ -77,7 +94,7 @@ public final class MerchantPosCheckoutActivity extends MerchantBaseActivity {
             productReductions.add(reduction);
             productDiscounts.add(discount);
         }
-        addCard(items);
+        itemsColumn.addView(items);
         LinearLayout detail=card();detail.addView(title("Rincian transaksi"));
         type=spinner(detail,"Jenis order",names("types",""));
         customer=spinner(detail,"Pelanggan",names("people","Pelanggan umum"));
@@ -122,7 +139,7 @@ public final class MerchantPosCheckoutActivity extends MerchantBaseActivity {
     }
     private LinearLayout column(){LinearLayout row=new LinearLayout(this);row.setOrientation(LinearLayout.VERTICAL);return row;}
     private LinearLayout card(){LinearLayout row=column();row.setPadding(dp(12),dp(10),dp(12),dp(10));row.setBackground(round(MerchantAppSettings.isDarkMode(this)?0xff17263a:Color.WHITE,dp(12)));return row;}
-    private void addCard(LinearLayout card){LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,-2);p.topMargin=dp(9);form.addView(card,p);}
+    private void addCard(LinearLayout card){LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,-2);p.topMargin=dp(9);checkoutColumn.addView(card,p);}
     private String money(long value){return "Rp "+currency.format(value);}
     private String[] names(String key,String placeholder){
         JSONArray list=data.optJSONArray(key);int offset=placeholder.isEmpty()?0:1;

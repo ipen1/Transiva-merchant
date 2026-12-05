@@ -18,6 +18,15 @@ final class MerchantPosUnits {
     static long gross(int qty,long price,String unit) {
         return "kg".equals(unit)?(qty*price+500)/1000:qty*price;
     }
+    static long retailGross(int qty, long price, String unit, JSONObject product) {
+        int bundle = product.optInt("bulkQuantity");
+        long bundlePrice = product.optLong("bulkPrice");
+        if ("pcs".equals(unit) && bundle >= 2 && bundlePrice > 0 && bundlePrice < bundle * price) {
+            return (qty / bundle) * bundlePrice + (qty % bundle) * price;
+        }
+        return gross(qty, price, unit);
+    }
+
     static long gross(JSONObject line) {
         return line.optLong("gross",gross(line.optInt("qty"),line.optLong("price"),line.optString("unit","pcs")));
     }
