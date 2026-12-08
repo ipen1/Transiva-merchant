@@ -80,7 +80,8 @@ public final class MerchantPosCheckoutActivity extends MerchantBaseActivity {
             LinearLayout info=column();info.setPadding(dp(7),0,dp(4),0);
             info.addView(tv(line.optString("name"),15,NAVY,true));
             long base=MerchantPosUnits.gross(line.optInt("qty"),line.optLong("price"),line.optString("unit","pcs"));
-            String rate=MerchantPosUnits.gross(line)<base?" · Harga beli banyak":" × "+money(line.optLong("price"));
+            long savings=Math.max(0,base-MerchantPosUnits.gross(line));
+            String rate=savings>0?" · Harga paket · Hemat "+money(savings):" × "+money(line.optLong("price"));
             info.addView(sub(MerchantPosUnits.quantity(line)+rate));
             row.addView(info,new LinearLayout.LayoutParams(0,-2,1));
             row.addView(tv(money(MerchantPosUnits.gross(line)),14,NAVY,true));items.addView(row);

@@ -1369,7 +1369,7 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
     private JSONArray stripOfflineProducts(JSONArray source) throws Exception{
         JSONArray clean=new JSONArray();
         String[] keys={"id","name","price","stock","barcode","category","tax","posDiscount","reason",
-                "saleMeasure","packSize","packPrice","caseSize","casePrice","packBarcode","caseBarcode","bulkQuantity","bulkPrice","requiresTopping","transivaCategory"};
+                "saleMeasure","packSize","packPrice","caseSize","casePrice","packBarcode","caseBarcode","bulkQuantity","bulkPrice","bulkTiers","requiresTopping","transivaCategory"};
         for(JSONObject row:rows(source)){
             JSONObject copy=new JSONObject();
             for(String key:keys)if(row.has(key))copy.put(key,row.opt(key));
@@ -1453,7 +1453,9 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         sale.put("offline",true).put("at",offlineLease.now(this));
         JSONObject latest=new JSONObject(offlineJournal.state().toString());
         JSONArray jobs=array(latest,"queue");
-        jobs.put(new JSONObject().put("revision",revision).put("request",UUID.randomUUID().toString()).put("sale",sale));
+        JSONObject lease=latest.optJSONObject("lease");
+        jobs.put(new JSONObject().put("revision",revision).put("request",UUID.randomUUID().toString())
+                .put("offline_lease",lease==null?null:lease.optString("token",null)).put("sale",sale));
         latest.put("queue",jobs).put("lastReceipt",sale).put("lastReceiptId",sale.optString("id"));
         if(latest.toString().getBytes(StandardCharsets.UTF_8).length>8_000_000)
             throw new IllegalArgumentException("Antrean offline penuh. Sambungkan internet untuk sinkronisasi.");
@@ -1890,10 +1892,21 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         EditText boxPrice=field(packaging,"Harga jual per dus (Rp, 0 nonaktif)",product.optString("casePrice","0"),InputType.TYPE_CLASS_NUMBER);
         EditText packBarcode=packagingBarcode(packaging,"Barcode pack",product.optString("packBarcode"));
         EditText boxBarcode=packagingBarcode(packaging,"Barcode dus",product.optString("caseBarcode"));
-        EditText bulkQuantity=field(packaging,"Jumlah pcs untuk harga beli banyak",product.optString("bulkQuantity","0"),InputType.TYPE_CLASS_NUMBER);
-        EditText bulkPrice=field(packaging,"Total harga beli banyak (Rp)",product.optString("bulkPrice","0"),InputType.TYPE_CLASS_NUMBER);
-        MerchantRupiahInput.attach(packPrice);MerchantRupiahInput.attach(boxPrice);MerchantRupiahInput.attach(bulkPrice);
-        place(packaging,text("Contoh: isi 3 pcs dan Rp10.000. Setiap 3 pcs dihitung Rp10.000, sisanya harga ecer. Gunakan 0 pada kedua kolom untuk menonaktifkan.",12,INK,false),6);
+        MerchantRupiahInput.attach(packPrice);MerchantRupiahInput.attach(boxPrice);
+        place(packaging,text("Harga paket ecer",15,INK,true),10);
+        place(packaging,text("Contoh: 3 pcs Rp10.000. Kasir memilih satu jenis paket paling hemat per produk. Sisa pcs dihitung ecer.",12,INK,false),4);
+        EditText[] quantities=new EditText[5], totals=new EditText[5];
+        JSONArray tiers=MerchantPosUnits.bulkTiers(product);
+        for(int i=0;i<quantities.length;i++){
+            JSONObject tier=tiers.optJSONObject(i);
+            LinearLayout pair=horizontal();
+            quantities[i]=input("Jumlah pcs",InputType.TYPE_CLASS_NUMBER);
+            totals[i]=input("Total Rp",InputType.TYPE_CLASS_NUMBER);
+            MerchantRupiahInput.attach(totals[i]);
+            if(tier!=null){quantities[i].setText(tier.optString("qty"));totals[i].setText(tier.optString("total"));}
+            weight(pair,quantities[i],0);weight(pair,totals[i],8);
+            place(packaging,pair,4);
+        }
         form.addView(packaging);
         EditText minimum=field(form,"Stok minimum",product.optString("reorderMin","5"),InputType.TYPE_CLASS_NUMBER);
         EditText target=field(form,"Target stok",product.optString("reorderTarget","30"),InputType.TYPE_CLASS_NUMBER);
@@ -1909,12 +1922,19 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         place(form,text("Untuk produk timbang, isi harga jual per kg di Edit Produk. Stok dasar dicatat dalam gram.",12,INK,false),7);
         ask("Satuan, barcode & harga beli banyak",form,"Simpan",()->{
             boolean kg=measure.getSelectedItemPosition()==1;
+            JSONArray configured=new JSONArray();
+            if(!kg)for(int i=0;i<quantities.length;i++){
+                long qty=amountRp(quantities[i],0,999999),total=amountRp(totals[i],0,1000000000);
+                if(qty==0&&total==0)continue;
+                if(qty<2||total==0)throw new IllegalArgumentException("Isi jumlah minimal 2 pcs dan total harga paket.");
+                configured.put(new JSONObject().put("qty",qty).put("total",total));
+            }
             retailCommand("product_settings",new JSONObject().put("product",product.optString("id"))
                     .put("measure",kg?"kg":"pcs").put("packSize",kg?1:integer(pack,1,999999))
                     .put("packPrice",kg?0:amountRp(packPrice,0,1000000000))
                     .put("caseSize",kg?1:integer(box,1,999999)).put("casePrice",kg?0:amountRp(boxPrice,0,1000000000))
                     .put("packBarcode",kg?"":entered(packBarcode)).put("caseBarcode",kg?"":entered(boxBarcode))
-                    .put("bulkQuantity",kg?0:integer(bulkQuantity,0,999999)).put("bulkPrice",kg?0:amountRp(bulkPrice,0,1000000000))
+                    .put("bulkTiers",configured)
                     .put("minimum",integer(minimum,0,999999)).put("target",integer(target,0,999999))
                     .put("supplier",entered(supplier)));
         });
@@ -2210,8 +2230,10 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         weight(line,details,8);
         details.addView(text(label(product,"Produk"),15,INK,true));
         place(details,text(rup(product.optLong("price"))+("kg".equals(product.optString("saleMeasure"))?" / kg":""),14,ACCENT,true),3);
-        if(!linked&&product.optString("unit","pcs").equals("pcs")&&product.optInt("bulkQuantity")>=2)
-            place(details,text(product.optInt("bulkQuantity")+" pcs · "+rup(product.optLong("bulkPrice")),12,0xff076347,true),2);
+        if(!linked&&"pcs".equals(product.optString("unit","pcs"))){
+            for(JSONObject tier:rows(MerchantPosUnits.bulkTiers(product)))
+                place(details,text(tier.optInt("qty")+" pcs · "+rup(tier.optLong("total")),12,0xff076347,true),2);
+        }
         if(product.optInt("factor",1)>1)
             place(details,text("Isi "+product.optInt("factor")+" pcs",12,0xff465a76,false),2);
         boolean inStock=!product.isNull("stock")&&product.optLong("stock")>0;
@@ -2307,6 +2329,13 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
     }
     private void compactOptions(String key){
         boolean discount="discounts".equals(key);
+        if(discount){
+            LinearLayout pricing=card();
+            pricing.addView(text("Harga paket per produk",15,INK,true));
+            place(pricing,text("Atur jumlah pcs dan harga total. Stok tetap dihitung per pcs.",12,INK,false),4);
+            place(pricing,action("Atur harga paket",0,this::choosePackageProduct,true),8);
+            place(content,pricing,8);
+        }
         LinearLayout heading=horizontal();
         weight(heading,text(discount?"Diskon transaksi":"Pilihan saat checkout",15,INK,true),0);
         heading.addView(action("Tambah",R.drawable.ic_merchant_plus,()->editEntity(key,null),true));
@@ -2327,6 +2356,20 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         }
         place(content,group,8);
     }
+    private void choosePackageProduct(){
+        if(requiresPin("products")){unlock(this::choosePackageProduct);return;}
+        List<JSONObject> products=new ArrayList<>();
+        List<String> labels=new ArrayList<>();
+        for(JSONObject product:rows(array(book,"products"))){
+            if("kg".equals(product.optString("saleMeasure")))continue;
+            products.add(product);labels.add(label(product,"Produk"));
+        }
+        if(products.isEmpty()){toast("Tambahkan produk ecer di Produk & stok.");return;}
+        new AlertDialog.Builder(this).setTitle("Pilih produk ecer")
+                .setItems(labels.toArray(new String[0]),(dialog,index)->retailProductSettings(products.get(index)))
+                .setNegativeButton("Tutup",null).show();
+    }
+
     private void editEntity(String key,JSONObject original) {
         JSONObject old=original==null?new JSONObject():original;
         LinearLayout form=formBody();Map<String,EditText> fields=new LinkedHashMap<>();
