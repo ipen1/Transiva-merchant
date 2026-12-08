@@ -13,8 +13,8 @@ android {
         // Google Play automatic protection requires Android 7.0 (API 24)+.
         minSdk 24
         targetSdk 36
-        versionCode 58
-        versionName '2.14.58'
+        versionCode 59
+        versionName '2.14.59'
         def posProject = providers.gradleProperty('merchantPosPlayProject')
                 .orElse(providers.environmentVariable('MERCHANT_POS_PLAY_PROJECT')).getOrElse('450425290065')
         def posKey = providers.gradleProperty('merchantPosLeasePublicKey')
