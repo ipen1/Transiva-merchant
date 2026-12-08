@@ -76,9 +76,8 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
     private boolean recoveryNetworkRegistered;
     private int cashierHistoryLimit=8;
     private Runnable afterSave;
-    private MerchantPosPending pendingStore, offlineStore;
-    private JSONObject offlineJournal=new JSONObject();
-    private final Map<String,Long> offlineStock=new HashMap<>();
+    private MerchantPosPending pendingStore;
+    private MerchantPosOfflineJournal offlineJournal;
     private boolean retailAvailable, offlineSyncing, offlineJournalFailed;
     private boolean offlineReadyCache;
     private MerchantPosLease offlineLease;
@@ -159,15 +158,15 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         MerchantResponsiveUi.onSafeSizeChanged(shell,(width,height)->{
             if(width>0&&width!=lastWorkspaceWidth){
                 lastWorkspaceWidth=width;
-                if(alive()&&book!=null)render();
+                if(alive()&&book!=null)renderKeepingPosition();
             }
         });
         if(state!=null) productCategoryFilter=state.getInt("pos_product_category",-1);
         pendingStore=new MerchantPosPending(this,sessionManager.getUserId(),username(),isStaff());
-        offlineStore=new MerchantPosPending(this,sessionManager.getUserId(),username(),isStaff(),"pos-offline-");
+        offlineJournal=new MerchantPosOfflineJournal(
+                new MerchantPosPending(this,sessionManager.getUserId(),username(),isStaff(),"pos-offline-"));
         try{
-            JSONObject cached=offlineStore.read();
-            if(cached!=null){offlineJournal=cached;indexOfflineStock();}
+            offlineJournal.load();
         }catch(Exception failure){
             offlineJournalFailed=true;
             toast("Antrean offline belum dapat dibaca. Data lokal tetap disimpan.");
@@ -218,7 +217,7 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
     }
     @Override public void onConfigurationChanged(android.content.res.Configuration configuration) {
         super.onConfigurationChanged(configuration);
-        if (shell!=null) shell.post(()->{if (alive()) render();});
+        if (shell!=null) shell.post(()->{if (alive()) renderKeepingPosition();});
     }
     @Override protected void onResume(){
         super.onResume();
@@ -267,7 +266,7 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         if(!MerchantConnectivity.isOnline(this)&&restoreOffline()){render();return;}
         busy=true;
         render();
-        final String chosen=hasOfflineQueue()?offlineJournal.optString("outlet"):outlet.isEmpty()?branchId():outlet;
+        final String chosen=hasOfflineQueue()?offlineJournal.state().optString("outlet"):outlet.isEmpty()?branchId():outlet;
         final JSONArray known=branches;
         worker.execute(()->{
             try {
@@ -586,8 +585,20 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         screen=next;
         if ("sale".equals(next) && cart.isEmpty()) load(false); else render();
     }
+    private int workspaceWidthDp() {
+        return lastWorkspaceWidth>0
+                ?Math.round(lastWorkspaceWidth/getResources().getDisplayMetrics().density):screenWidthDp();
+    }
+
     private boolean wideWorkspace() {
-        return screenWidthDp()>=760;
+        return workspaceWidthDp()>=600;
+    }
+
+    private void renderKeepingPosition() {
+        int position=scroll==null?0:scroll.getScrollY();
+        render();
+        ScrollView current=scroll;
+        current.post(()->{if(current==scroll)current.scrollTo(0,position);});
     }
 
     private void render() {
@@ -617,12 +628,13 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         body.addView(top);
         scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.setClipToPadding(false);
         boolean dual=wideWorkspace()&&"sale".equals(screen)&&book!=null&&!busy&&pending==null;
+        boolean shortLandscape=getResources().getConfiguration().screenHeightDp<430 && dual;
         if(dual){
             LinearLayout workspace=horizontal();
             workspace.setGravity(Gravity.TOP);
             workspace.addView(scroll,new LinearLayout.LayoutParams(0,-1,1f));
             checkoutHost=vertical();
-            LinearLayout.LayoutParams pane=new LinearLayout.LayoutParams(dp(screenWidthDp()>=1024?365:310),-1);
+            LinearLayout.LayoutParams pane=new LinearLayout.LayoutParams(dp(Math.min(365,Math.max(232,workspaceWidthDp()/3))),-1);
             pane.setMargins(0,dp(10),dp(12),dp(10));
             workspace.addView(checkoutHost,pane);
             body.addView(workspace,new LinearLayout.LayoutParams(-1,0,1));
@@ -668,7 +680,7 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
             tab.setOnClickListener(v->go(key));tab.setFocusable(true);tab.setSelected(selected);
             weight(dock,tab,0);
         }
-        if(tabs.length>0)body.addView(dock);
+        if(tabs.length>0&&!shortLandscape)body.addView(dock);
         ViewCompat.requestApplyInsets(shell);
     }
     private TextView center(TextView text) { text.setGravity(Gravity.CENTER);return text; }
@@ -1342,30 +1354,16 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
             },sale);
         }catch(Exception failure){toast(message(failure,"Rincian checkout belum dapat disimpan."));}
     }
-    private JSONArray offlineQueue(){return array(offlineJournal,"queue");}
+    private JSONArray offlineQueue(){return offlineJournal.queue();}
     private boolean hasOfflineQueue(){return offlineQueue().length()>0;}
     private boolean offlineCheckout(){return !MerchantConnectivity.isOnline(this)||hasOfflineQueue();}
     private boolean offlineReady(){
         return !offlineJournalFailed && writable && offlineLease!=null && offlineLease.valid(this)
-                && outlet.equals(offlineJournal.optString("outlet"));
+                && outlet.equals(offlineJournal.state().optString("outlet"));
     }
 
     private long offlineStockUsed(String base){
-        return outlet.equals(offlineJournal.optString("outlet"))?offlineStock.getOrDefault(base,0L):0L;
-    }
-
-    private void indexOfflineStock(){
-        offlineStock.clear();
-        for(JSONObject job:rows(offlineQueue())){
-            for(JSONObject line:rows(array(job.optJSONObject("sale"),"items")))
-                offlineStock.merge(line.optString("id"),line.optLong("stockQty",line.optLong("qty")),Long::sum);
-        }
-    }
-
-    private void storeOffline(JSONObject latest) throws Exception {
-        offlineStore.write(latest);
-        offlineJournal=latest;
-        indexOfflineStock();
+        return offlineJournal.stockUsed(outlet,base);
     }
 
     private JSONArray stripOfflineProducts(JSONArray source) throws Exception{
@@ -1382,24 +1380,24 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
 
     private void refreshOfflineCache(){
         if(offlineJournalFailed||book==null||outlet.isEmpty())return;
-        if(hasOfflineQueue()&&!outlet.equals(offlineJournal.optString("outlet")))return;
+        if(hasOfflineQueue()&&!outlet.equals(offlineJournal.state().optString("outlet")))return;
         try{
             if(issuedOfflineLease.isEmpty()){
                 offlineLease=null;
-                if(outlet.equals(offlineJournal.optString("outlet")))
-                    storeOffline(withoutOfflineLease());
+                if(outlet.equals(offlineJournal.state().optString("outlet")))
+                    offlineJournal.save(withoutOfflineLease());
                 return;
             }
             JSONObject license=MerchantPosLease.anchor(this,issuedOfflineLease);
             MerchantPosLease verified=MerchantPosLease.read(this,license,outlet);
             if(verified==null)throw new IOException("Izin offline tidak valid.");
-            JSONObject latest=new JSONObject(offlineJournal.toString()).put("outlet",outlet)
+            JSONObject latest=new JSONObject(offlineJournal.state().toString()).put("outlet",outlet)
                     .put("lease",license).put("revision",revision)
                     .put("branch",record(outlet,outletName()))
                     .put("book",new JSONObject().put("products",stripOfflineProducts(array(book,"products")))
                             .put("types",array(book,"types")))
                     .put("catalog",stripOfflineProducts(catalog));
-            storeOffline(latest);
+            offlineJournal.save(latest);
             offlineLease=verified;
         }catch(Exception failure){
             toast("Katalog atau izin offline belum dapat diperbarui.");
@@ -1410,30 +1408,30 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         writable=false;
         offlineLease=null;
         book=null;
-        try {storeOffline(withoutOfflineLease());}
+        try {offlineJournal.save(withoutOfflineLease());}
         catch(Exception ignored) {toast("Izin offline gagal diperbarui.");}
     }
 
     private JSONObject withoutOfflineLease() throws Exception {
-        JSONObject revoked=new JSONObject(offlineJournal.toString());
+        JSONObject revoked=new JSONObject(offlineJournal.state().toString());
         revoked.remove("lease");
         return revoked;
     }
 
     private boolean restoreOffline(){
-        JSONObject snapshot=offlineJournal.optJSONObject("book");
-        String cachedOutlet=offlineJournal.optString("outlet");
+        JSONObject snapshot=offlineJournal.state().optJSONObject("book");
+        String cachedOutlet=offlineJournal.state().optString("outlet");
         if(snapshot==null||cachedOutlet.isEmpty()||(!hasOfflineQueue()&&!outlet.isEmpty()&&!cachedOutlet.equals(outlet)))return false;
-        offlineLease=MerchantPosLease.read(this,offlineJournal.optJSONObject("lease"),cachedOutlet);
+        offlineLease=MerchantPosLease.read(this,offlineJournal.state().optJSONObject("lease"),cachedOutlet);
         if(offlineLease==null||!offlineLease.valid(this))return false;
         offlineReadyCache=true;
         retailAvailable=true;
         writable=true;
         outlet=cachedOutlet;
         book=normalize(snapshot);
-        branches=new JSONArray().put(offlineJournal.optJSONObject("branch"));
-        catalog=array(offlineJournal,"catalog");
-        revision=offlineJournal.optInt("revision");
+        branches=new JSONArray().put(offlineJournal.state().optJSONObject("branch"));
+        catalog=array(offlineJournal.state(),"catalog");
+        revision=offlineJournal.state().optInt("revision");
         if(!"sale".equals(screen)&&!"receipt".equals(screen))screen="home";
         scheduleOfflineExpiry();
         return true;
@@ -1453,13 +1451,13 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
                 ||!sale.optString("promoId").isEmpty()||sale.optLong("redeem")!=0)
             throw new IllegalArgumentException("Offline hanya mendukung tunai untuk pelanggan umum, tanpa poin atau promo pelanggan.");
         sale.put("offline",true).put("at",offlineLease.now(this));
-        JSONObject latest=new JSONObject(offlineJournal.toString());
+        JSONObject latest=new JSONObject(offlineJournal.state().toString());
         JSONArray jobs=array(latest,"queue");
         jobs.put(new JSONObject().put("revision",revision).put("request",UUID.randomUUID().toString()).put("sale",sale));
         latest.put("queue",jobs).put("lastReceipt",sale).put("lastReceiptId",sale.optString("id"));
         if(latest.toString().getBytes(StandardCharsets.UTF_8).length>8_000_000)
             throw new IllegalArgumentException("Antrean offline penuh. Sambungkan internet untuk sinkronisasi.");
-        storeOffline(latest);
+        offlineJournal.save(latest);
         cart.clear();receipt=sale.optString("id");screen="receipt";
         render();
         syncOffline();
@@ -1469,7 +1467,7 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         if(!alive()||!foreground||offlineSyncing||busy||pending!=null||!hasOfflineQueue()||!MerchantConnectivity.isOnline(this))return;
         offlineSyncing=true;
         JSONObject job=offlineQueue().optJSONObject(0);
-        String location=offlineJournal.optString("outlet");
+        String location=offlineJournal.state().optString("outlet");
         worker.execute(()->{
             try{
                 JSONObject response=new JSONObject(postJson(endpoint(location),job));
@@ -1491,28 +1489,9 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
                         return;
                     }
                     try{
-                        JSONObject updated=new JSONObject(offlineJournal.toString());
-                        JSONArray rest=array(updated,"queue");
-                        rest.remove(0);
                         JSONObject authoritative=response.optJSONObject("book");
-                        if(authoritative!=null){
-                            JSONObject snapshot=updated.optJSONObject("book");
-                            snapshot.put("products",stripOfflineProducts(array(authoritative,"products")));
-                        }
-                        JSONArray snapshotCatalog=array(updated,"catalog");
-                        for(JSONObject line:rows(array(job.optJSONObject("sale"),"items"))){
-                            JSONObject linked=find(snapshotCatalog,"id",line.optString("id"));
-                            if(linked!=null&&!linked.isNull("stock")){
-                                int stock=Math.max(0,linked.optInt("stock")-line.optInt("stockQty",line.optInt("qty")));
-                                linked.put("stock",stock);
-                            }
-                        }
-                        String savedId=job.optJSONObject("sale").optString("id");
-                        if(savedId.equals(updated.optString("lastReceiptId"))){
-                            updated.remove("lastReceiptId");updated.remove("lastReceipt");
-                        }
-                        updated.put("revision",response.optInt("revision",revision));
-                        storeOffline(updated);
+                        JSONArray products=authoritative==null?null:stripOfflineProducts(array(authoritative,"products"));
+                        String savedId=offlineJournal.acknowledge(job,response.optInt("revision",revision),products);
                         offlineIssue="";offlineConflict=false;
                         JSONObject confirmed=response.optJSONObject("receipt");
                         if(confirmed!=null&&savedId.equals(receipt))recentReceipt=confirmed;
@@ -1547,16 +1526,16 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
                 place(content,action("Catat penyelesaian transaksi gagal",0,this::reconcileOffline,false),6);
         }else if(writable&&MerchantConnectivity.isOnline(this)){
             place(content,action(offlineReady()?"Perpanjang izin tunai offline":"Aktifkan tunai offline",0,()->
-                    confirm("Izin tunai offline","Berlaku hingga 7 hari, maksimal sampai Premium berakhir, untuk satu akun dan perangkat di outlet ini.",
+                    confirm("Izin tunai offline","Izin berlaku maksimal tujuh hari hingga akhir masa Premium. Tanggal dan jam berakhir ditampilkan setelah aktivasi.",
                             ()->retailCommand("offline_enable",new JSONObject())),false),6);
         }else if(offlineReady()){
             place(content,text("Tunai offline · Berlaku sampai "+format("dd MMM HH:mm",offlineLease.until),13,ACCENT,true),6);
         }else if(!MerchantConnectivity.isOnline(this)){
             place(content,text("Mode tunai offline tidak aktif. Sambungkan internet.",13,INK,false),6);
         }
-        if(array(offlineJournal,"reconciled").length()>0)
+        if(array(offlineJournal.state(),"reconciled").length()>0)
             place(content,action("Salin catatan rekonsiliasi",0,()->copyRetailText("Rekonsiliasi kasir",
-                    array(offlineJournal,"reconciled").toString()),false),6);
+                    array(offlineJournal.state(),"reconciled").toString()),false),6);
     }
 
     private void reconcileOffline(){
@@ -1571,16 +1550,16 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
             String reason=required(note);
             if(reason.length()>240)throw new IllegalArgumentException("Catatan maksimal 240 karakter.");
             if(offlineSyncing||offlineQueue().optJSONObject(0)!=job)throw new IllegalArgumentException("Antrean berubah.");
-            JSONArray remaining=array(new JSONObject(offlineJournal.toString()),"queue");
+            JSONArray remaining=array(new JSONObject(offlineJournal.state().toString()),"queue");
             remaining.remove(0);
-            JSONObject state=new JSONObject(offlineJournal.toString());
+            JSONObject state=new JSONObject(offlineJournal.state().toString());
             JSONArray archived=array(state,"reconciled");
             archived.put(new JSONObject().put("job",job).put("note",reason).put("at",System.currentTimeMillis()));
             state.put("queue",remaining).put("reconciled",archived);
             if(sale.optString("id").equals(state.optString("lastReceiptId"))){
                 state.remove("lastReceiptId");state.remove("lastReceipt");
             }
-            storeOffline(state);
+            offlineJournal.save(state);
             offlineIssue="";offlineConflict=false;
             render();
             syncOffline();
@@ -1641,8 +1620,8 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         JSONObject saved=cashier
                 ? find(cashierSales==null?new JSONArray():cashierSales,"id",receipt)
                 : find(array(book,"sales"),"id",receipt);
-        if(saved==null&&receipt.equals(offlineJournal.optString("lastReceiptId"))){
-            JSONObject local=offlineJournal.optJSONObject("lastReceipt");
+        if(saved==null&&receipt.equals(offlineJournal.state().optString("lastReceiptId"))){
+            JSONObject local=offlineJournal.state().optJSONObject("lastReceipt");
             if(local!=null)saved=local;
         }
         if(saved==null&&recentReceipt!=null&&receipt.equals(recentReceipt.optString("id")))saved=recentReceipt;
