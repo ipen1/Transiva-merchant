@@ -30,9 +30,24 @@ public class MerchantSettingsActivity extends MerchantBaseActivity {
         MerchantAppSettings.apply(this);
     }
 
+    private MerchantCategory accountCategory;
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (accountCategory != null) accountCategory.read();
+    }
+
     private void build(LinearLayout root) {
         root.addView(title("Pengaturan"));root.addView(sub("Usaha, tampilan, dan keamanan akun"));
         LinearLayout main=settingCard();
+        if (!isStaff()) {
+            TextView categoryValue = tv("Memeriksa kategori…", 12, MUTED, false);
+            accountCategory = new MerchantCategory(this, category -> categoryValue.setText(MerchantCategory.label(category)));
+            LinearLayout categoryRow = actionRow("Kategori akun", "", accountCategory::choose);
+            ((LinearLayout) categoryRow.getChildAt(0)).addView(categoryValue);
+            main.addView(categoryRow);
+            main.addView(divider());
+        }
         main.addView(actionRow("Profil toko","Nama dan banner",()->open(MerchantRestaurantProfileActivity.class)));
         main.addView(divider());main.addView(actionRow("Operasional","Jam buka dan persiapan pesanan",()->open(MerchantOperationsActivity.class)));
         main.addView(divider());main.addView(actionRow("Tema aplikasi",MerchantAppSettings.themeLabel(this),()->MerchantAppSettings.showThemePicker(this)));

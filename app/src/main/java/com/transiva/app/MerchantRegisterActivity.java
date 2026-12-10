@@ -32,10 +32,6 @@ public class MerchantRegisterActivity extends MerchantAuthActivity {
     private static final int REQ_LOCATION=501;
     private static final float TARGET_ACCURACY_M=25f, MAX_ACCEPTED_ACCURACY_M=40f;
     private static final long LOCATION_TIMEOUT_MS=25000L;
-    private static final String[] BUSINESS_CATEGORIES = {
-            "Makanan & Restoran", "Minuman & Kopi", "Roti & Camilan",
-            "Sembako", "Pasar Segar", "Frozen Food"
-    };
     private EditText name,username,email,phone,password,latitude,longitude;
     private Button categoryPicker;
     private int selectedCategory = -1;
@@ -63,9 +59,9 @@ public class MerchantRegisterActivity extends MerchantAuthActivity {
             EditText[] fields = {name, username, email, phone};
             String[] keys = {"name", "username", "email", "phone"};
             for (int i = 0; i < fields.length; i++) fields[i].setText(b.getString(keys[i], ""));
-            String savedCategory = b.getString("category", "");
-            for (int i = 0; i < BUSINESS_CATEGORIES.length; i++) {
-                if (BUSINESS_CATEGORIES[i].equals(savedCategory)) selectedCategory = i;
+            String savedCategory = b.getString("account_category", "");
+            for (int i = 0; i < MerchantCategory.LABELS.length; i++) {
+                if (MerchantCategory.CODES[i].equals(savedCategory)) selectedCategory = i;
             }
             updateCategoryPicker();
             // Passwords and GPS fixes are deliberately reacquired after recreation.
@@ -86,8 +82,8 @@ public class MerchantRegisterActivity extends MerchantAuthActivity {
         description = authText("", 13, false); description.setTextColor(mutedColor);
         formCard.addView(description, lp(-1,-2,0,6,0,16));
         for (int i=0; i<steps.length; i++) {steps[i]=new LinearLayout(this); steps[i].setOrientation(LinearLayout.VERTICAL); formCard.addView(steps[i]);}
-        name=field(steps[0],"Nama restoran / merchant",InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_WORDS);
-        steps[0].addView(label("Kategori usaha"));
+        name=field(steps[0],"Nama usaha",InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_WORDS);
+        steps[0].addView(label("Kategori akun"));
         categoryPicker = new Button(this);
         categoryPicker.setAllCaps(false);
         categoryPicker.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
@@ -98,8 +94,8 @@ public class MerchantRegisterActivity extends MerchantAuthActivity {
         categoryPicker.setOnClickListener(v -> {
             if (busy) return;
             PremiumDialogs.builder(this)
-                    .setTitle("Pilih kategori usaha")
-                    .setSingleChoiceItems(BUSINESS_CATEGORIES, selectedCategory, (dialog, which) -> {
+                    .setTitle("Pilih kategori akun")
+                    .setSingleChoiceItems(MerchantCategory.LABELS, selectedCategory, (dialog, which) -> {
                         selectedCategory = which;
                         updateCategoryPicker();
                         statusText.setVisibility(View.GONE);
@@ -143,10 +139,10 @@ public class MerchantRegisterActivity extends MerchantAuthActivity {
         mountAuth();
     }
     private void updateCategoryPicker() {
-        String value = selectedCategory < 0 ? "Pilih kategori usaha" : BUSINESS_CATEGORIES[selectedCategory];
+        String value = selectedCategory < 0 ? "Pilih kategori akun" : MerchantCategory.LABELS[selectedCategory];
         categoryPicker.setText(value + "  ▾");
         categoryPicker.setTextColor(selectedCategory < 0 ? mutedColor : inkColor);
-        categoryPicker.setContentDescription("Kategori usaha. " + value);
+        categoryPicker.setContentDescription("Kategori akun. " + value);
     }
 
     private void showStep(boolean animate) {
@@ -171,7 +167,7 @@ public class MerchantRegisterActivity extends MerchantAuthActivity {
         if (step == 0) {
             if (!required(name)) return false;
             if (selectedCategory < 0) {
-                showStatus("Pilih kategori usaha untuk melanjutkan.", false);
+                showStatus("Pilih kategori akun untuk melanjutkan.", false);
                 categoryPicker.requestFocus();
                 return false;
             }
@@ -194,7 +190,7 @@ public class MerchantRegisterActivity extends MerchantAuthActivity {
     @Override protected void onSaveInstanceState(Bundle state){
         EditText[] fields={name,username,email,phone};String[] keys={"name","username","email","phone"};
         for(int i=0;i<fields.length;i++)state.putString(keys[i],fields[i].getText().toString());
-        state.putString("category", selectedCategory < 0 ? "" : BUSINESS_CATEGORIES[selectedCategory]);
+        state.putString("account_category", selectedCategory < 0 ? "" : MerchantCategory.CODES[selectedCategory]);
         state.putInt("step",step);super.onSaveInstanceState(state);
     }
     @Override protected void onStop(){
@@ -230,7 +226,7 @@ public class MerchantRegisterActivity extends MerchantAuthActivity {
         if(bestLocation==null||locationAccuracy<=0||locationAccuracy>MAX_ACCEPTED_ACCURACY_M){showStatus("Ambil lokasi dengan akurasi maksimal ±40 meter.",false);return;}
         final JSONObject body=new JSONObject();
         try {
-            body.put("name",name.getText().toString().trim());body.put("category",BUSINESS_CATEGORIES[selectedCategory]);
+            body.put("name",name.getText().toString().trim());body.put("account_category",MerchantCategory.CODES[selectedCategory]);
             body.put("username",username.getText().toString().trim().toLowerCase(Locale.US));
             body.put("email",email.getText().toString().trim().toLowerCase(Locale.US));body.put("phone",normalizedPhone());
             body.put("password",password.getText().toString());

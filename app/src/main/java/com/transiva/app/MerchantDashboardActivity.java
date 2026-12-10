@@ -39,6 +39,13 @@ public class MerchantDashboardActivity extends MerchantBaseActivity {
     private JSONArray pendingOrders=new JSONArray();
     private boolean premium;
     private TextView accessLabel;
+    private MerchantCategory accountCategory;
+    private boolean categoryPromptShown;
+    private String category = "";
+    private LinearLayout foodActions, extraFoodActions;
+    private TextView categoryInfo;
+    private boolean categoryVisible;
+    private TextView categoryBadge;
     private boolean incomingVisible, incomingReading, incomingQueued, incomingUpdating, incomingStale=true, incomingMore;
     private final Runnable incomingPoll=new Runnable() {
         @Override public void run() {
@@ -56,10 +63,33 @@ public class MerchantDashboardActivity extends MerchantBaseActivity {
     @Override protected void onCreate(Bundle b){
         super.onCreate(b);
         build();
+        accountCategory = new MerchantCategory(this, this::showCategory);
+    }
+
+    private void showCategory(String value) {
+        category = value;
+        boolean food = value.isEmpty() || "food".equals(value);
+        foodActions.setVisibility(food ? View.VISIBLE : View.GONE);
+        extraFoodActions.setVisibility(food ? View.VISIBLE : View.GONE);
+        categoryInfo.setVisibility(food ? View.GONE : View.VISIBLE);
+        categoryInfo.setText("barber".equals(value)
+                ? "TransBarber · Panggilan belum dibuka. Kelola profil dan lokasi agar pelanggan bisa menemukan usaha."
+                : "TransShop · Kelola produk dan stok dari menu Kasir.");
+        categoryBadge.setText(MerchantCategory.label(value));
+        renderIncoming();
+        if (categoryVisible && value.isEmpty() && !isStaff() && !categoryPromptShown) {
+            categoryPromptShown = true;
+            PremiumDialogs.builder(this).setTitle("Akun Anda belum mempunyai kategori")
+                    .setMessage("Tetapkan kategori sesuai layanan usaha Anda.")
+                    .setPositiveButton("Tetapkan sekarang", (dialog, which) -> accountCategory.choose())
+                    .setNegativeButton("Nanti", null).show();
+        }
     }
 
     @Override protected void onResume(){
         super.onResume();
+        categoryVisible = true;
+        if (accountCategory != null) accountCategory.read();
         if(!realtimeRegistered){
             MerchantRealtime.register(this, realtimeReceiver);
             realtimeRegistered = true;
@@ -72,6 +102,7 @@ public class MerchantDashboardActivity extends MerchantBaseActivity {
     @Override protected void onPause(){
         super.onPause();
         stopAuto();
+        categoryVisible=false;
         incomingVisible=false;
         handler.removeCallbacks(incomingPoll);
         incomingStale=true;
@@ -102,6 +133,8 @@ public class MerchantDashboardActivity extends MerchantBaseActivity {
         identity.addView(name);
         accessLabel = tv(isStaff() ? "Staf cabang" : "Pemilik", 11, MUTED, true);
         identity.addView(accessLabel);
+        categoryBadge = tv("", 11, MUTED, true);
+        identity.addView(categoryBadge);
         TextView cashier = tv("Kasir", 15, 0xFF0955B5, true);
         cashier.setGravity(Gravity.CENTER);
         cashier.setPadding(dp(10), 0, dp(10), 0);
@@ -135,7 +168,11 @@ public class MerchantDashboardActivity extends MerchantBaseActivity {
         section.setLetterSpacing(-.02f);
         addBlock(root, section, 14);
 
+        categoryInfo = tv("", 13, MUTED, true);
+        categoryInfo.setVisibility(View.GONE);
+        addBlock(root, categoryInfo, 8);
         LinearLayout first = actions();
+        foodActions = first;
         ordersTile = orderTile();
         addPair(first, ordersTile);
         addPair(first, tile(R.drawable.ic_merchant_menu, "Semua Menu", "Atur ketersediaan", true,
@@ -143,8 +180,9 @@ public class MerchantDashboardActivity extends MerchantBaseActivity {
         addBlock(root, first, 8);
 
         LinearLayout second = actions();
-        addPair(second, tile(R.drawable.ic_merchant_plus, "Tambah Menu", "", false,
-                () -> open(MerchantAddMenuActivity.class)));
+        extraFoodActions = tile(R.drawable.ic_merchant_plus, "Tambah Menu", "", false,
+                () -> open(MerchantAddMenuActivity.class));
+        addPair(second, extraFoodActions);
         addPair(second, tile(R.drawable.ic_merchant_activity, "Operasional", "", false,
                 () -> open(MerchantOperationsActivity.class)));
         addBlock(root, second, 8);
@@ -432,7 +470,8 @@ public class MerchantDashboardActivity extends MerchantBaseActivity {
 
     private void loadIncoming() {
         String token=sessionManager.getToken();
-        if (!incomingVisible || token==null || token.isEmpty()) return;
+        if (!incomingVisible || token==null || token.isEmpty()
+                || "shop".equals(category) || "barber".equals(category)) return;
         if (incomingReading || incomingUpdating) {
             incomingQueued=true;
             return;
@@ -490,6 +529,10 @@ public class MerchantDashboardActivity extends MerchantBaseActivity {
 
     private void renderIncoming() {
         if (incoming==null) return;
+        if ("shop".equals(category) || "barber".equals(category)) {
+            incoming.setVisibility(View.GONE);
+            return;
+        }
         incoming.removeAllViews();
         incoming.setVisibility(pendingOrders.length()>0 || (incomingChecked && incomingStale)?View.VISIBLE:View.GONE);
         if (incomingChecked && incomingStale) {
