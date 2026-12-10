@@ -1,0 +1,171 @@
+package com.transiva.app;
+
+import android.app.AlertDialog;
+import android.content.Intent;
+import android.net.Uri;
+import android.os.Bundle;
+import android.text.InputFilter;
+import android.text.InputType;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.Button;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+public final class MerchantBarberActivity extends MerchantBaseActivity {
+    private static final int SELECT_PHOTO=731;
+    private static final String URL=BASE+"transbarber.php?mode=merchant";
+    private LinearLayout root;
+    private boolean busy;
+    private int slot;
+    private String draftName="",draftPrice="";
+    private Uri photo;
+
+    @Override protected void onCreate(Bundle state){
+        super.onCreate(state);
+        root=new LinearLayout(this);setContentView(page(root));
+        if(state!=null){
+            slot=state.getInt("slot");
+            draftName=state.getString("name","");
+            draftPrice=state.getString("price","");
+            String selected=state.getString("photo","");
+            if(!selected.isEmpty())photo=Uri.parse(selected);
+        }
+        load();
+    }
+
+    private void load() {
+        if(busy)return;
+        busy=true;
+        root.removeAllViews();root.addView(title("TransBarber"));
+        root.addView(sub("Memuat paket dan pesanan…"));
+        if(MerchantNetworkExecutor.executeRead(this,"barber-merchant",()->{
+            JSONObject result=new JSONObject();
+            try{result=new JSONObject(get(URL));}catch(Exception ignored){}
+            JSONObject reply=result;runOnUiThread(()->{busy=false;if(active())render(reply);});
+        })==null){busy=false;render(new JSONObject());}
+    }
+
+    private void render(JSONObject data){
+        root.removeAllViews();root.addView(title("TransBarber"));
+        action(root,"Muat ulang",this::load);
+        if(!data.optBoolean("success")){
+            root.addView(sub(data.optString("message","Paket dan pesanan belum dapat dimuat.")));return;
+        }
+        root.addView(sub("Paket · Pelanggan membayar tambahan Rp2.000 per pesanan"));
+        JSONArray packages=data.optJSONArray("packages");
+        for(int i=1;i<=2;i++){
+            JSONObject selected=null;
+            if(packages!=null)for(int j=0;j<packages.length();j++){
+                JSONObject row=packages.optJSONObject(j);
+                if(row!=null&&row.optInt("slot")==i)selected=row;
+            }
+            final JSONObject item=selected;
+            final int index=i;
+            action(root,item==null?"Atur paket "+i:item.optString("name")+" · Rp"+item.optInt("price"),()->{
+                slot=index;draftName=item==null?"":item.optString("name");
+                draftPrice=item==null?"":String.valueOf(item.optInt("price"));photo=null;edit();
+            });
+        }
+        root.addView(title("Permintaan pelanggan"));
+        JSONArray orders=data.optJSONArray("orders");
+        if(orders==null||orders.length()==0)root.addView(sub("Belum ada permintaan."));
+        else for(int i=0;i<orders.length();i++){
+            JSONObject order=orders.optJSONObject(i);if(order==null)continue;
+            LinearLayout card=new LinearLayout(this);card.setOrientation(LinearLayout.VERTICAL);
+            card.setPadding(dp(12),dp(9),dp(12),dp(9));card.setBackground(round(0xffffffff,dp(14)));
+            String status=order.optString("status");
+            String mode="home".equals(order.optString("mode"))?"Panggilan · "+order.optString("address"):"Datang ke Barbershop";
+            card.addView(tv("#"+order.optLong("id")+" · "+order.optString("package_name"),15,NAVY,true));
+            card.addView(sub(order.optString("username")+" · "+mode+"\nTotal Rp"+(order.optInt("base_price")+order.optInt("fee"))+" · "+status(status)));
+            if("pending".equals(status)){
+                action(card,"Terima",()->update(order,"accepted"));
+                action(card,"Tolak",()->update(order,"declined"));
+            }else if("accepted".equals(status))action(card,"Selesaikan",()->update(order,"finished"));
+            LinearLayout.LayoutParams size=new LinearLayout.LayoutParams(-1,-2);size.bottomMargin=dp(7);
+            root.addView(card,size);
+        }
+        if(slot>0)edit();
+        MerchantAppSettings.apply(this);
+    }
+
+    private void edit(){
+        LinearLayout fields=new LinearLayout(this);fields.setOrientation(LinearLayout.VERTICAL);
+        fields.setPadding(dp(16),0,dp(16),0);
+        EditText name=input("Nama paket",InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        name.setFilters(new InputFilter[]{new InputFilter.LengthFilter(100)});name.setText(draftName);fields.addView(name);
+        EditText price=input("Harga dasar (Rp)",InputType.TYPE_CLASS_NUMBER);price.setText(draftPrice);fields.addView(price);
+        AlertDialog dialog=PremiumDialogs.builder(this).setTitle("Paket "+slot).setView(fields)
+                .setNegativeButton("Batal",(d,w)->slot=0)
+                .setPositiveButton("Simpan",null).create();
+        dialog.setOnCancelListener(d->slot=0);
+        action(fields,photo==null?"Pilih foto paket":"Ganti foto terpilih",()->{
+            remember(name,price);dialog.dismiss();
+            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType("image/*"),SELECT_PHOTO);
+        });
+        dialog.setOnShowListener(d->dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener(v->{
+                    remember(name,price);
+                    if(draftName.isEmpty()||!draftPrice.matches("[0-9]{1,8}")){
+                        toast("Isi nama dan harga dasar.");return;
+                    }
+                    final int index=slot;final Uri selected=photo;
+                    final String label=draftName,amount=draftPrice;
+                    request(()->{
+                        JSONObject fieldsPayload=new JSONObject().put("action","package").put("slot",index)
+                                .put("name",label).put("price",amount);
+                        java.util.Map<String,PreparedImage> files=new java.util.LinkedHashMap<>();
+                        if(selected!=null)files.put("image",prepareAiResizeToWebp(selected,"barber",960,0,240000));
+                        return new JSONObject(MerchantHttpClient.postMultipart(this,URL,fieldsPayload,files));
+                    },()->{slot=0;photo=null;dialog.dismiss();});
+                }));
+        dialog.show();
+    }
+
+    private void remember(EditText name,EditText price){
+        draftName=name.getText().toString().trim();draftPrice=price.getText().toString().trim();
+    }
+    @Override protected void onActivityResult(int request,int result,Intent data){
+        super.onActivityResult(request,result,data);
+        if(request==SELECT_PHOTO&&slot>0){
+            if(result==RESULT_OK&&data!=null){
+                photo=data.getData();
+                if(photo!=null)try{
+                    getContentResolver().takePersistableUriPermission(photo,Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                }catch(SecurityException ignored){}
+            }
+            edit();
+        }
+    }
+    private void update(JSONObject order,String action){
+        new android.app.AlertDialog.Builder(this).setTitle(status(action)+" pesanan?")
+                .setNegativeButton("Batal",null).setPositiveButton("Konfirmasi",(d,w)->request(
+                        ()->new JSONObject(postJson(URL,new JSONObject().put("order_id",order.optLong("id"))
+                                .put("action",action))),()->{})).show();
+    }
+    private void request(java.util.concurrent.Callable<JSONObject> task,Runnable done){
+        if(busy)return;busy=true;
+        if(!MerchantNetworkExecutor.executeWrite("merchant-barber",()->{
+            JSONObject result=new JSONObject();
+            try{result=task.call();}catch(Exception ignored){}
+            JSONObject reply=result;
+            runOnUiThread(()->{
+                busy=false;if(!active())return;
+                toast(reply.optString("message","Perubahan belum dapat disimpan."));
+                if(reply.optBoolean("success")){done.run();load();}
+            });
+        })){busy=false;toast("Sistem sedang sibuk.");}
+    }
+    private void action(LinearLayout host,String text,Runnable action){
+        Button button=outlineBtn(text);button.setOnClickListener(v->action.run());host.addView(button);
+    }
+    private boolean active(){return !isFinishing()&&!isDestroyed()&&screenToken().equals(sessionManager.getToken());}
+    private String status(String value){
+        switch(value){case "accepted":return "Diterima";case "declined":return "Ditolak";case "finished":return "Selesai";case "cancelled":return "Dibatalkan";default:return "Menunggu konfirmasi";}
+    }
+    @Override protected void onSaveInstanceState(Bundle state){
+        super.onSaveInstanceState(state);state.putInt("slot",slot);state.putString("name",draftName);state.putString("price",draftPrice);
+        if(photo!=null)state.putString("photo",photo.toString());
+    }
+}

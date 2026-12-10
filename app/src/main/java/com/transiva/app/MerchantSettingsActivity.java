@@ -46,14 +46,20 @@ public class MerchantSettingsActivity extends MerchantBaseActivity {
             TextView categoryValue = tv("Memeriksa kategori…", 12, MUTED, false);
             LinearLayout bioRow = actionRow("Bio Barbershop", "Deskripsi singkat di peta Customer", this::loadBarberBio);
             bioRow.setVisibility(View.GONE);
+            LinearLayout packagesRow = actionRow("Paket & pesanan TransBarber",
+                    "Kelola dua paket dan permintaan pelanggan", () -> open(MerchantBarberActivity.class));
+            packagesRow.setVisibility(View.GONE);
             accountCategory = new MerchantCategory(this, category -> {
                 categoryValue.setText(MerchantCategory.label(category));
-                bioRow.setVisibility("barber".equals(category) ? View.VISIBLE : View.GONE);
+                int visibility = "barber".equals(category) ? View.VISIBLE : View.GONE;
+                bioRow.setVisibility(visibility);
+                packagesRow.setVisibility(visibility);
             });
             LinearLayout categoryRow = actionRow("Kategori akun", "", accountCategory::choose);
             ((LinearLayout) categoryRow.getChildAt(0)).addView(categoryValue);
             main.addView(categoryRow);
             main.addView(bioRow);
+            main.addView(packagesRow);
             main.addView(divider());
         }
         main.addView(actionRow("Profil toko","Nama dan banner",()->open(MerchantRestaurantProfileActivity.class)));

@@ -44,6 +44,7 @@ public class MerchantDashboardActivity extends MerchantBaseActivity {
     private String category = "";
     private LinearLayout foodActions, extraFoodActions;
     private TextView categoryInfo;
+    private LinearLayout barberActions;
     private boolean categoryVisible;
     private TextView categoryBadge;
     private boolean incomingVisible, incomingReading, incomingQueued, incomingUpdating, incomingStale=true, incomingMore;
@@ -72,8 +73,9 @@ public class MerchantDashboardActivity extends MerchantBaseActivity {
         foodActions.setVisibility(food ? View.VISIBLE : View.GONE);
         extraFoodActions.setVisibility(food ? View.VISIBLE : View.GONE);
         categoryInfo.setVisibility(food ? View.GONE : View.VISIBLE);
+        barberActions.setVisibility("barber".equals(value) && !isStaff() ? View.VISIBLE : View.GONE);
         categoryInfo.setText("barber".equals(value)
-                ? "TransBarber · Panggilan belum dibuka. Kelola profil dan lokasi agar pelanggan bisa menemukan usaha."
+                ? "TransBarber · Kelola paket pangkas dan permintaan pelanggan."
                 : "TransShop · Kelola produk dan stok dari menu Kasir.");
         categoryBadge.setText(MerchantCategory.label(value));
         renderIncoming();
@@ -171,6 +173,10 @@ public class MerchantDashboardActivity extends MerchantBaseActivity {
         categoryInfo = tv("", 13, MUTED, true);
         categoryInfo.setVisibility(View.GONE);
         addBlock(root, categoryInfo, 8);
+        barberActions = tile(R.drawable.ic_merchant_menu, "Paket & pesanan TransBarber", "", true,
+                () -> open(MerchantBarberActivity.class));
+        barberActions.setVisibility(View.GONE);
+        addBlock(root, barberActions, 8);
         LinearLayout first = actions();
         foodActions = first;
         ordersTile = orderTile();
