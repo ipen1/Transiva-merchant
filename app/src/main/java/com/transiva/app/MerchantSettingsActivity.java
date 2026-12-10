@@ -20,6 +20,7 @@ import org.json.JSONObject;
 public class MerchantSettingsActivity extends MerchantBaseActivity {
     private static final String CHANGE_PIN_URL = BASE + "merchant_change_pin.php";
     private static final String CHANGE_CREDENTIALS_URL = BASE + "merchant_change_credentials.php";
+    private static final String BARBER_PROFILE_URL = BASE + "merchant_barber_profile.php";
     private static final String DELETE_ACCOUNT_URL = BASE + "merchant_delete_account.php";
 
     @Override protected void onCreate(Bundle state) {
@@ -31,6 +32,7 @@ public class MerchantSettingsActivity extends MerchantBaseActivity {
     }
 
     private MerchantCategory accountCategory;
+    private boolean loadingBarberBio, savingBarberBio;
 
     @Override protected void onResume() {
         super.onResume();
@@ -42,10 +44,16 @@ public class MerchantSettingsActivity extends MerchantBaseActivity {
         LinearLayout main=settingCard();
         if (!isStaff()) {
             TextView categoryValue = tv("Memeriksa kategori…", 12, MUTED, false);
-            accountCategory = new MerchantCategory(this, category -> categoryValue.setText(MerchantCategory.label(category)));
+            LinearLayout bioRow = actionRow("Bio Barbershop", "Deskripsi singkat di peta Customer", this::loadBarberBio);
+            bioRow.setVisibility(View.GONE);
+            accountCategory = new MerchantCategory(this, category -> {
+                categoryValue.setText(MerchantCategory.label(category));
+                bioRow.setVisibility("barber".equals(category) ? View.VISIBLE : View.GONE);
+            });
             LinearLayout categoryRow = actionRow("Kategori akun", "", accountCategory::choose);
             ((LinearLayout) categoryRow.getChildAt(0)).addView(categoryValue);
             main.addView(categoryRow);
+            main.addView(bioRow);
             main.addView(divider());
         }
         main.addView(actionRow("Profil toko","Nama dan banner",()->open(MerchantRestaurantProfileActivity.class)));
@@ -80,6 +88,85 @@ public class MerchantSettingsActivity extends MerchantBaseActivity {
         root.addView(accounts);
         Button logout=outlineBtn("Keluar dari akun");logout.setTextColor(Color.parseColor("#DC2626"));
         logout.setOnClickListener(v->confirmLogout());root.addView(logout);
+    }
+
+    private void loadBarberBio() {
+        if (loadingBarberBio || savingBarberBio) return;
+        loadingBarberBio = true;
+        if (MerchantNetworkExecutor.executeRead(this, "barber-bio", () -> {
+            try {
+                JSONObject result = new JSONObject(get(BARBER_PROFILE_URL));
+                runOnUiThread(() -> {
+                    loadingBarberBio = false;
+                    if (!activeBarberScreen()) return;
+                    if (result.optBoolean("success")) editBarberBio(result.optString("bio", ""));
+                    else toast(result.optString("message", "Bio belum dapat dimuat."));
+                });
+            } catch (Exception unavailable) {
+                runOnUiThread(() -> {
+                    loadingBarberBio = false;
+                    if (activeBarberScreen()) toast("Bio belum dapat dimuat. Coba lagi.");
+                });
+            }
+        }) == null) {
+            loadingBarberBio = false;
+            toast("Sistem sedang sibuk. Coba lagi.");
+        }
+    }
+
+    private void editBarberBio(String previous) {
+        LinearLayout content = new LinearLayout(this);
+        content.setPadding(dp(20), dp(4), dp(20), 0);
+        EditText bio = input("Contoh: Pangkas pria, hair styling dan perawatan rambut",
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                        | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+        bio.setSingleLine(false);
+        bio.setMinLines(3);
+        bio.setMaxLines(5);
+        bio.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(240)});
+        bio.setText(previous);
+        bio.setSelection(bio.length());
+        content.addView(bio, new LinearLayout.LayoutParams(-1, -2));
+        AlertDialog dialog = PremiumDialogs.builder(this).setTitle("Bio Barbershop")
+                .setMessage("Tampil di kartu marka lokasi. Maksimal 240 karakter.")
+                .setView(content).setNegativeButton("Batal", null)
+                .setPositiveButton("Simpan", null).create();
+        dialog.setOnShowListener(ignored -> dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+                .setOnClickListener(v -> saveBarberBio(dialog, bio.getText().toString().trim())));
+        dialog.show();
+    }
+
+    private void saveBarberBio(AlertDialog dialog, String text) {
+        if (savingBarberBio) return;
+        Button save = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+        savingBarberBio = true;
+        save.setEnabled(false);
+        if (!MerchantNetworkExecutor.executeWrite("barber-bio", () -> {
+            boolean success = false;
+            String message = "Bio belum dapat disimpan. Coba lagi.";
+            try {
+                JSONObject result = new JSONObject(postJson(BARBER_PROFILE_URL, new JSONObject().put("bio", text)));
+                success = result.optBoolean("success");
+                if (!success) message = result.optString("message", message);
+            } catch (Exception unavailable) { }
+            boolean saved = success;
+            String feedback = message;
+            runOnUiThread(() -> {
+                savingBarberBio = false;
+                if (!activeBarberScreen()) return;
+                save.setEnabled(true);
+                if (saved) dialog.dismiss();
+                toast(saved ? "Bio Barbershop tersimpan." : feedback);
+            });
+        })) {
+            savingBarberBio = false;
+            save.setEnabled(true);
+            toast("Sistem sedang sibuk. Coba lagi.");
+        }
+    }
+
+    private boolean activeBarberScreen() {
+        return !isFinishing() && !isDestroyed() && screenToken().equals(sessionManager.getToken());
     }
 
     private void addSection(LinearLayout root, String text, int topMargin) {
