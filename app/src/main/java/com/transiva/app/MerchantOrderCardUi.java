@@ -2,10 +2,10 @@ package com.transiva.app;
 
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.LayerDrawable;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -80,15 +80,13 @@ final class MerchantOrderCardUi {
     }
 
     void choice(LinearLayout parent, String title, String choice) {
-        TextView caption = label(title, 13, host.NAVY, true);
-        TextView value = label(choice, 16, host.NAVY, true);
-        LinearLayout strip = pair(caption, value, 1.35f, 1f, 222);
-        strip.setPadding(host.dp(10), host.dp(6), host.dp(7), host.dp(6));
-        GradientDrawable accent = host.round(ui.dark() ? 0xffc79553 : 0xff8a581f, host.dp(7));
-        GradientDrawable fill = host.round(ui.dark() ? 0xff302b28 : 0xfffff7e9, host.dp(6));
-        LayerDrawable background = new LayerDrawable(new android.graphics.drawable.Drawable[]{accent, fill});
-        background.setLayerInsetRelative(1, host.dp(3), 0, 0, 0);
-        strip.setBackground(background);
+        TextView caption = label(title, 12, host.MUTED, true);
+        TextView value = label(choice, 13, ui.dark() ? 0xffffe0a5 : 0xff684411, true);
+        value.setPadding(host.dp(9), host.dp(4), host.dp(9), host.dp(4));
+        value.setBackground(host.round(ui.dark() ? 0xff574127 : 0xffffe6b8, host.dp(9)));
+        FrameLayout space = new FrameLayout(host);
+        space.addView(value, new FrameLayout.LayoutParams(-2, -2, Gravity.START));
+        LinearLayout strip = pair(caption, space, 1.15f, 1f, 222);
         LinearLayout.LayoutParams gap = new LinearLayout.LayoutParams(-1, -2);
         gap.topMargin = host.dp(4);
         parent.addView(strip, gap);
