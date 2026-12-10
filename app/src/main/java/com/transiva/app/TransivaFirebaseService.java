@@ -69,10 +69,12 @@ public class TransivaFirebaseService extends FirebaseMessagingService {
         if (!targetUser.isEmpty() && !targetUser.equals(session.getUserId())) return;
         if (!value(data, "target_app_scope", "merchant").equals("merchant")) return;
         String targetSession = value(data, "target_session_hash", "");
+        boolean barberOrder = "merchant_barber_order".equals(type);
+        if (barberOrder && session.isMerchantStaff()) return;
         boolean reminder = "melani_reminder".equals(type);
         if (reminder && session.isMerchantStaff()) return;
         boolean callUpdate = "webrtc_call".equalsIgnoreCase(type);
-        boolean sessionBound = reminder || callUpdate || "merchant_driver_chat".equalsIgnoreCase(type)
+        boolean sessionBound = barberOrder || reminder || callUpdate || "merchant_driver_chat".equalsIgnoreCase(type)
                 || "merchant_driver_arrived_pickup".equalsIgnoreCase(type)
                 || "merchant_food_cancel_request".equalsIgnoreCase(type)
                 || "merchant_food_driver_timeout".equalsIgnoreCase(type)
@@ -113,7 +115,7 @@ public class TransivaFirebaseService extends FirebaseMessagingService {
         String signal = (type + " " + event + " " + status + " " + title
                 + (merchantDriverChat ? "" : " " + body)).toLowerCase(Locale.US);
         boolean waitingStatus = "merchant_waiting_status".equalsIgnoreCase(type);
-        boolean incomingOrder = !reminder && !waitingStatus && !merchantDriverChat && isIncomingOrder(signal);
+        boolean incomingOrder = !reminder && !waitingStatus && !merchantDriverChat && (barberOrder || isIncomingOrder(signal));
         boolean driverArrived = !reminder && !waitingStatus && !merchantDriverChat && isDriverArrived(signal);
         boolean urgent = incomingOrder || driverArrived || merchantDriverChat;
 
@@ -137,7 +139,7 @@ public class TransivaFirebaseService extends FirebaseMessagingService {
         if (!receivedForToken.equals(session.getToken()) || !session.isLoggedIn()) return;
 
         // Refresh visible screens immediately. Polling remains only as a fallback.
-        if (!reminder) MerchantRealtime.publish(this, incomingOrder ? "new_order" : (driverArrived ? "driver_arrived" : (merchantDriverChat ? "merchant_driver_chat" : "update")), orderId);
+        if (!reminder) MerchantRealtime.publish(this, barberOrder ? "barber_order" : incomingOrder ? "new_order" : (driverArrived ? "driver_arrived" : (merchantDriverChat ? "merchant_driver_chat" : "update")), orderId);
 
 
         String dedupeKey = (targetSession + "|" + orderId + "|" + type + "|" + status + "|"
@@ -149,7 +151,8 @@ public class TransivaFirebaseService extends FirebaseMessagingService {
 
         createChannels();
 
-        Intent target = reminder ? new Intent(this, MerchantDashboardActivity.class)
+        Intent target = barberOrder ? new Intent(this, MerchantBarberActivity.class)
+                : reminder ? new Intent(this, MerchantDashboardActivity.class)
                 : waitingStatus || orderStaff ? new Intent(this, MerchantOrdersActivity.class) : targetIntent(type, status, signal);
         target.addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_NEW_TASK);
         target.putExtra("notification_type", type);
@@ -195,6 +198,8 @@ public class TransivaFirebaseService extends FirebaseMessagingService {
                 .setCategory(merchantDriverChat ? NotificationCompat.CATEGORY_MESSAGE : NotificationCompat.CATEGORY_STATUS)
                 .setSound(sound)
                 .setVibrate(urgent ? new long[]{0, 450, 180, 450, 180, 700} : new long[]{0, 250});
+
+        if (barberOrder) b.addAction(R.drawable.ic_stat_merchant_order, "Lihat pesanan", contentIntent);
 
         if (waitingStatus && "waiting_started".equals(event)) {
             try {

@@ -20,6 +20,16 @@ public final class MerchantBarberActivity extends MerchantBaseActivity {
     private int slot;
     private String draftName="",draftPrice="";
     private Uri photo;
+    private BarberOrderChat chat;
+    private boolean editing;
+    private boolean refreshPending;
+    private final android.content.BroadcastReceiver orderUpdates = new android.content.BroadcastReceiver() {
+        @Override public void onReceive(android.content.Context context, Intent intent) {
+            if (!"barber_order".equals(intent.getStringExtra(MerchantRealtime.EXTRA_REASON))) return;
+            if (editing || busy) refreshPending = true;
+            else load();
+        }
+    };
 
     @Override protected void onCreate(Bundle state){
         super.onCreate(state);
@@ -34,15 +44,43 @@ public final class MerchantBarberActivity extends MerchantBaseActivity {
         load();
     }
 
+    @Override protected void onStart() {
+        super.onStart();
+        MerchantRealtime.register(this, orderUpdates);
+        if (refreshPending && !editing) load();
+    }
+
+    @Override protected void onStop() {
+        unregisterReceiver(orderUpdates);
+        if (chat != null) chat.close();
+        super.onStop();
+    }
+
+    @Override protected void onNewIntent(Intent intent) {
+        boolean branchChanged = isBranchChange(intent);
+        super.onNewIntent(intent);
+        if (branchChanged) return;
+        setIntent(intent);
+        if (busy || editing) refreshPending = true;
+        else load();
+    }
+
     private void load() {
         if(busy)return;
+        refreshPending=false;
         busy=true;
         root.removeAllViews();root.addView(title("TransBarber"));
         root.addView(sub("Memuat paket dan pesanan…"));
         if(MerchantNetworkExecutor.executeRead(this,"barber-merchant",()->{
             JSONObject result=new JSONObject();
             try{result=new JSONObject(get(URL));}catch(Exception ignored){}
-            JSONObject reply=result;runOnUiThread(()->{busy=false;if(active())render(reply);});
+            JSONObject reply=result;
+            runOnUiThread(() -> {
+                busy=false;
+                if (!active()) return;
+                if (refreshPending && !editing) load();
+                else render(reply);
+            });
         })==null){busy=false;render(new JSONObject());}
     }
 
@@ -62,12 +100,15 @@ public final class MerchantBarberActivity extends MerchantBaseActivity {
             }
             final JSONObject item=selected;
             final int index=i;
+            if (item != null) packagePhoto(root, item.optString("image_url"), null);
             action(root,item==null?"Atur paket "+i:item.optString("name")+" · Rp"+item.optInt("price"),()->{
                 slot=index;draftName=item==null?"":item.optString("name");
                 draftPrice=item==null?"":String.valueOf(item.optInt("price"));photo=null;edit();
             });
         }
         root.addView(title("Permintaan pelanggan"));
+        String requested = getIntent().getStringExtra("order_id");
+        LinearLayout focus = null;
         JSONArray orders=data.optJSONArray("orders");
         if(orders==null||orders.length()==0)root.addView(sub("Belum ada permintaan."));
         else for(int i=0;i<orders.length();i++){
@@ -78,6 +119,8 @@ public final class MerchantBarberActivity extends MerchantBaseActivity {
             String mode="home".equals(order.optString("mode"))?"Panggilan · "+order.optString("address"):"Datang ke Barbershop";
             card.addView(tv("#"+order.optLong("id")+" · "+order.optString("package_name"),15,NAVY,true));
             card.addView(sub(order.optString("username")+" · "+mode+"\nTotal Rp"+(order.optInt("base_price")+order.optInt("fee"))+" · "+status(status)));
+            action(card,"Chat pelanggan",()->openChat(order));
+            if (Long.toString(order.optLong("id")).equals(requested)) focus = card;
             if("pending".equals(status)){
                 action(card,"Terima",()->update(order,"accepted"));
                 action(card,"Tolak",()->update(order,"declined"));
@@ -85,11 +128,53 @@ public final class MerchantBarberActivity extends MerchantBaseActivity {
             LinearLayout.LayoutParams size=new LinearLayout.LayoutParams(-1,-2);size.bottomMargin=dp(7);
             root.addView(card,size);
         }
-        if(slot>0)edit();
+        if (focus != null) {
+            LinearLayout target = focus;
+            target.post(() -> target.requestRectangleOnScreen(
+                    new android.graphics.Rect(0, 0, target.getWidth(), target.getHeight()), false));
+            getIntent().removeExtra("order_id");
+        }
+        if(slot>0 && !editing)edit();
         MerchantAppSettings.apply(this);
     }
 
+    private void openChat(JSONObject order) {
+        if (chat != null) chat.close();
+        long id = order.optLong("id");
+        String endpoint = URL + "&action=chat&order_id=" + id;
+        chat = new BarberOrderChat(this, "merchant", order.optString("username","Pelanggan"), id,
+                new BarberOrderChat.Api() {
+                    @Override public JSONObject read(long before) throws Exception {
+                        return new JSONObject(get(endpoint + "&before_id=" + before));
+                    }
+                    @Override public JSONObject send(JSONObject message) throws Exception {
+                        return new JSONObject(postJson(URL, message));
+                    }
+                });
+        chat.show();
+    }
+
+    private void packagePhoto(LinearLayout target, String url, Uri local) {
+        if (local == null && !url.startsWith(BASE + "transbarber.php?mode=merchant_photo&")) return;
+        android.widget.ImageView image = new android.widget.ImageView(this);
+        image.setContentDescription("Foto paket Barber");
+        target.addView(image, new LinearLayout.LayoutParams(-1, dp(112)));
+        com.bumptech.glide.RequestManager images = com.bumptech.glide.Glide.with(this);
+        if (local != null) {
+            images.load(local).centerCrop().into(image);
+            return;
+        }
+        com.bumptech.glide.load.model.LazyHeaders headers = new com.bumptech.glide.load.model.LazyHeaders.Builder()
+                .addHeader("Authorization", "Bearer " + screenToken())
+                .addHeader("X-App-Scope", "merchant")
+                .addHeader("X-Device-UUID", DeviceIdentityManager.getInstallationUuid(this)).build();
+        images.load(new com.bumptech.glide.load.model.GlideUrl(url, headers)).centerCrop()
+                .skipMemoryCache(true).diskCacheStrategy(com.bumptech.glide.load.engine.DiskCacheStrategy.NONE)
+                .into(image);
+    }
+
     private void edit(){
+        editing=true;
         LinearLayout fields=new LinearLayout(this);fields.setOrientation(LinearLayout.VERTICAL);
         fields.setPadding(dp(16),0,dp(16),0);
         EditText name=input("Nama paket",InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
@@ -99,6 +184,11 @@ public final class MerchantBarberActivity extends MerchantBaseActivity {
                 .setNegativeButton("Batal",(d,w)->slot=0)
                 .setPositiveButton("Simpan",null).create();
         dialog.setOnCancelListener(d->slot=0);
+        dialog.setOnDismissListener(d->{
+            editing=false;
+            if (slot == 0 && refreshPending && !busy) load();
+        });
+        if (photo != null) packagePhoto(fields, "", photo);
         action(fields,photo==null?"Pilih foto paket":"Ganti foto terpilih",()->{
             remember(name,price);dialog.dismiss();
             startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
@@ -116,8 +206,20 @@ public final class MerchantBarberActivity extends MerchantBaseActivity {
                         JSONObject fieldsPayload=new JSONObject().put("action","package").put("slot",index)
                                 .put("name",label).put("price",amount);
                         java.util.Map<String,PreparedImage> files=new java.util.LinkedHashMap<>();
-                        if(selected!=null)files.put("image",prepareAiResizeToWebp(selected,"barber",960,0,240000));
-                        return new JSONObject(MerchantHttpClient.postMultipart(this,URL,fieldsPayload,files));
+                        PreparedImage resized = null;
+                        try {
+                            if (selected != null) {
+                                resized = prepareAiResizeToWebp(selected,"barber",960,0,240000);
+                                files.put("image", resized);
+                                fieldsPayload.put("has_image", "1");
+                            }
+                            return new JSONObject(MerchantHttpClient.postMultipart(this,URL,fieldsPayload,files));
+                        } finally {
+                            if (resized != null && "file".equals(resized.uri.getScheme())) {
+                                String cachePath = resized.uri.getPath();
+                                if (cachePath != null) new java.io.File(cachePath).delete();
+                            }
+                        }
                     },()->{slot=0;photo=null;dialog.dismiss();});
                 }));
         dialog.show();
