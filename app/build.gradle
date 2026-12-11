@@ -54,6 +54,9 @@ android {
 }
 
 dependencies {
+    implementation 'com.google.crypto.tink:tink-android:1.16.0'
+    implementation 'androidx.work:work-runtime:2.9.1'
+
     implementation 'io.github.webrtc-sdk:android:144.7559.09'
     testImplementation 'junit:junit:4.13.2'
     implementation 'androidx.activity:activity:1.9.3'
