@@ -31,6 +31,7 @@ public class TransivaFirebaseService extends FirebaseMessagingService {
     @Override
     public void onMessageReceived(RemoteMessage message) {
         Map<String, String> data = message.getData();
+        if (data != null && E2eeWorker.handlePush(this,data)) return;
 
         String title = value(data, "title", "Transiva Merchant");
         String body = value(data, "body", "Ada pembaruan untuk merchant Anda.");

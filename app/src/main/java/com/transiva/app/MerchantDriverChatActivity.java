@@ -110,6 +110,8 @@ public class MerchantDriverChatActivity extends MerchantBaseActivity {
         if (realtimeRegistered) { try { unregisterReceiver(realtimeReceiver); } catch (Exception ignored) {} realtimeRegistered = false; }
     }
 
+    private volatile boolean secureOrderChat;
+
     private void build() {
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
@@ -178,6 +180,10 @@ public class MerchantDriverChatActivity extends MerchantBaseActivity {
         send.setOnClickListener(v -> sendText(input.getText().toString(), true));
         composer.addView(send, sendParams);
         page.addView(composer);
+        E2eeEntry.attach(this,page,"merchant",()-> {
+            secureOrderChat=true;
+            composer.setVisibility(View.GONE);
+        });
         applyChatInsets(page);
         MerchantResponsiveUi.onSafeSizeChanged(page, (width, height) -> {
             boolean compact = height < dp(260);
@@ -236,6 +242,7 @@ public class MerchantDriverChatActivity extends MerchantBaseActivity {
     }
 
     private void load(boolean initial) {
+        if (secureOrderChat) return;
         if (loading) { reloadAfterCurrent=true; return; }
         if (orderId.isEmpty() && orderDbId.isEmpty()) return;
         reloadAfterCurrent = false;
