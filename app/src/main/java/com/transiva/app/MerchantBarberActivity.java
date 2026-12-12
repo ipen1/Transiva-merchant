@@ -120,7 +120,13 @@ public final class MerchantBarberActivity extends MerchantBaseActivity {
             card.addView(tv("#"+order.optLong("id")+" · "+order.optString("package_name"),15,NAVY,true));
             card.addView(sub(order.optString("username")+" · "+mode+"\nTotal Rp"+(order.optInt("base_price")+order.optInt("fee"))+" · "+status(status)));
             action(card,"Chat pelanggan",()->openChat(order));
-            if (Long.toString(order.optLong("id")).equals(requested)) focus = card;
+            if (Long.toString(order.optLong("id")).equals(requested)) {
+                focus = card;
+                if (getIntent().getBooleanExtra("open_secure_barber_chat", false)) {
+                    getIntent().removeExtra("open_secure_barber_chat");
+                    openChat(order);
+                }
+            }
             if("pending".equals(status)){
                 action(card,"Terima",()->update(order,"accepted"));
                 action(card,"Tolak",()->update(order,"declined"));

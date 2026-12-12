@@ -90,6 +90,7 @@ public class MerchantDashboardActivity extends MerchantBaseActivity {
 
     @Override protected void onResume(){
         super.onResume();
+        E2eeWorker.enroll(this);
         categoryVisible = true;
         if (accountCategory != null) accountCategory.read();
         if(!realtimeRegistered){

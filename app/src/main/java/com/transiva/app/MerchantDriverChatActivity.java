@@ -110,7 +110,7 @@ public class MerchantDriverChatActivity extends MerchantBaseActivity {
         if (realtimeRegistered) { try { unregisterReceiver(realtimeReceiver); } catch (Exception ignored) {} realtimeRegistered = false; }
     }
 
-    private volatile boolean secureOrderChat;
+    private E2eeEntry secureChat;
 
     private void build() {
         LinearLayout page = new LinearLayout(this);
@@ -180,10 +180,7 @@ public class MerchantDriverChatActivity extends MerchantBaseActivity {
         send.setOnClickListener(v -> sendText(input.getText().toString(), true));
         composer.addView(send, sendParams);
         page.addView(composer);
-        E2eeEntry.attach(this,page,"merchant",()-> {
-            secureOrderChat=true;
-            composer.setVisibility(View.GONE);
-        });
+        secureChat = E2eeEntry.attach(this, page, scroll, messages, "merchant", this::addMessage);
         applyChatInsets(page);
         MerchantResponsiveUi.onSafeSizeChanged(page, (width, height) -> {
             boolean compact = height < dp(260);
@@ -242,7 +239,6 @@ public class MerchantDriverChatActivity extends MerchantBaseActivity {
     }
 
     private void load(boolean initial) {
-        if (secureOrderChat) return;
         if (loading) { reloadAfterCurrent=true; return; }
         if (orderId.isEmpty() && orderDbId.isEmpty()) return;
         reloadAfterCurrent = false;
@@ -253,7 +249,8 @@ public class MerchantDriverChatActivity extends MerchantBaseActivity {
         int mark=canRead()&&visible>=1200&&cursor>readThrough?cursor:0;
         java.util.concurrent.Future<?> readTask = MerchantNetworkExecutor.executeRead(this, "driver-chat:" + orderDbId, () -> {
             try {
-                String url=chatEndpoint()+"&last_id="+cursor+"&receipt_ids="+receiptIds+readParams(mark,visible);
+                String url=chatEndpoint()+"&last_id="+cursor+"&receipt_ids="+receiptIds+readParams(mark,visible)
+                        + (!initial && secureChat.secureActive() ? "&calls_only=1" : "");
                 JSONObject r = new JSONObject(get(url));
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) return;
@@ -314,7 +311,8 @@ public class MerchantDriverChatActivity extends MerchantBaseActivity {
             messages.removeView(emptyConversation);
             emptyConversation=null;
         }
-        boolean mine="customer".equalsIgnoreCase(message.optString("sender_type",""));
+        boolean mine=E2eeEntry.secureRow(message) ? message.optBoolean("secure_mine")
+                : "customer".equalsIgnoreCase(message.optString("sender_type",""));
         LinearLayout wrapper=new LinearLayout(this);
         wrapper.setOrientation(LinearLayout.VERTICAL);
         wrapper.setGravity(mine?Gravity.END:Gravity.START);
@@ -325,11 +323,12 @@ public class MerchantDriverChatActivity extends MerchantBaseActivity {
         body.setHorizontallyScrolling(false);
         body.setMaxLines(Integer.MAX_VALUE);
         body.setEllipsize(null);
-        bubble.addView(body, new LinearLayout.LayoutParams(-2, -2));
+        if (!secureChat.addMedia(bubble, message, mine)) bubble.addView(body, new LinearLayout.LayoutParams(-2, -2));
         TextView timestamp=tv("",10,MUTED,false);
         chatStyle.receipt(timestamp,message,mine);
         chatStyle.appendMeta(bubble,timestamp);
-        if(mine)receiptViews.put(message.optInt("id",0),timestamp);
+        if (E2eeEntry.secureRow(message) && !message.optString("secure_state").isEmpty()) timestamp.setText(message.optString("secure_state"));
+        if(mine && !E2eeEntry.secureRow(message))receiptViews.put(message.optInt("id",0),timestamp);
         LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);
         lp.setMargins(0,dp(2),0,dp(2));
         messages.addView(wrapper,lp);
@@ -344,6 +343,9 @@ public class MerchantDriverChatActivity extends MerchantBaseActivity {
         }
         sending = true;
         send.setEnabled(false);
+        if (secureChat.sendText(text, () -> {
+            if (fromComposer && raw.contentEquals(input.getText())) input.setText("");
+        }, () -> { sending = false; send.setEnabled(chatOpen); })) return;
         boolean queued = MerchantNetworkExecutor.executeWrite("chat-send:" + orderDbId + ":" + Integer.toHexString(text.hashCode()), () -> {
             try {
                 JSONObject p=new JSONObject();p.put("order_id",orderId);p.put("order_db_id",orderDbId);p.put("message",text);
