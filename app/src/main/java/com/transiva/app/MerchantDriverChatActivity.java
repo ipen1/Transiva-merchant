@@ -180,7 +180,7 @@ public class MerchantDriverChatActivity extends MerchantBaseActivity {
         send.setOnClickListener(v -> sendText(input.getText().toString(), true));
         composer.addView(send, sendParams);
         page.addView(composer);
-        secureChat = E2eeEntry.attach(this, page, scroll, messages, "merchant", this::addMessage);
+        secureChat = E2eeEntry.attach(this, page, scroll, messages, input, "merchant", this::addMessage);
         applyChatInsets(page);
         MerchantResponsiveUi.onSafeSizeChanged(page, (width, height) -> {
             boolean compact = height < dp(260);
@@ -272,7 +272,7 @@ public class MerchantDriverChatActivity extends MerchantBaseActivity {
         String assignedDriver = safe(r.optString("driver_name")).trim();
         chatOpen=r.optBoolean("success",false)&&!r.optBoolean("ended",false)&&!assignedDriver.isEmpty();
         callDriver.setEnabled(chatOpen);callDriver.setAlpha(chatOpen?1f:.45f);quick.setEnabled(chatOpen);
-        input.setEnabled(chatOpen);send.setEnabled(chatOpen&&!sending);
+        input.setEnabled(chatOpen&&!r.optBoolean("staff_chat_read_only"));send.setEnabled(input.isEnabled()&&!sending);
         if(!assignedDriver.isEmpty()){driverName=assignedDriver;driverTitle.setText(driverName);}
         if (!r.optBoolean("success",false)) { status.setText(r.optString("message","Chat belum tersedia")); return; }
         status.setText(r.optBoolean("ended",false)?"Riwayat pesanan":"Pesanan #"+first(orderId,orderDbId));
@@ -327,7 +327,7 @@ public class MerchantDriverChatActivity extends MerchantBaseActivity {
         TextView timestamp=tv("",10,MUTED,false);
         chatStyle.receipt(timestamp,message,mine);
         chatStyle.appendMeta(bubble,timestamp);
-        if (E2eeEntry.secureRow(message) && !message.optString("secure_state").isEmpty()) timestamp.setText(message.optString("secure_state"));
+        E2eeEntry.receipt(timestamp,message,mine);
         if(mine && !E2eeEntry.secureRow(message))receiptViews.put(message.optInt("id",0),timestamp);
         LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);
         lp.setMargins(0,dp(2),0,dp(2));

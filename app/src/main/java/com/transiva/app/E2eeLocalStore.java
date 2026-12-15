@@ -88,6 +88,14 @@ final class E2eeLocalStore implements AutoCloseable {
         db.execSQL("CREATE TABLE IF NOT EXISTS pins (peer TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, identity BLOB NOT NULL)");
         db.execSQL("CREATE TABLE IF NOT EXISTS messages (room TEXT NOT NULL, id TEXT NOT NULL, author TEXT NOT NULL, time INTEGER NOT NULL, metadata BLOB NOT NULL, attachment BLOB, outgoing BLOB, failed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(room,id,author))");
         db.execSQL("CREATE INDEX IF NOT EXISTS by_room ON messages(room,time)");
+        db.execSQL("CREATE TABLE IF NOT EXISTS secure_receipts (peer TEXT NOT NULL, id TEXT NOT NULL, state INTEGER NOT NULL, PRIMARY KEY(peer,id))");
+        db.execSQL("CREATE TABLE IF NOT EXISTS secure_seen (sender TEXT NOT NULL, id TEXT NOT NULL, uploaded INTEGER NOT NULL DEFAULT 0, saved_at INTEGER NOT NULL, PRIMARY KEY(sender,id))");
+        db.execSQL("CREATE TABLE IF NOT EXISTS secure_seen_retry (sender TEXT NOT NULL,id TEXT NOT NULL,after_ms INTEGER NOT NULL,PRIMARY KEY(sender,id))");
+        db.execSQL("CREATE TABLE IF NOT EXISTS secure_sync_state (name TEXT PRIMARY KEY,value TEXT NOT NULL)");
+        db.execSQL("CREATE TABLE IF NOT EXISTS secure_send_failures (room TEXT NOT NULL,id TEXT NOT NULL,author TEXT NOT NULL,attempts INTEGER NOT NULL,PRIMARY KEY(room,id,author))");
+        db.execSQL("CREATE TABLE IF NOT EXISTS secure_send_retry (room TEXT NOT NULL,id TEXT NOT NULL,author TEXT NOT NULL,after_ms INTEGER NOT NULL,PRIMARY KEY(room,id,author))");
+        db.execSQL("CREATE TABLE IF NOT EXISTS secure_receipt_check (peer TEXT NOT NULL,id TEXT NOT NULL,checked INTEGER NOT NULL,PRIMARY KEY(peer,id))");
+        db.execSQL("CREATE TABLE IF NOT EXISTS secure_notify (room TEXT NOT NULL,id TEXT NOT NULL,author TEXT NOT NULL,created INTEGER NOT NULL,PRIMARY KEY(room,id,author))");
         db.execSQL("CREATE TABLE IF NOT EXISTS room_context (request_id TEXT PRIMARY KEY, payload BLOB NOT NULL)");
     }
 
@@ -118,6 +126,38 @@ final class E2eeLocalStore implements AutoCloseable {
         db.insertWithOnConflict("room_context",null,cv,SQLiteDatabase.CONFLICT_REPLACE);
     }
 
+    private String voicePrefix(String room) { return "voice-draft-"+room+"-"; }
+
+    File voiceDraft(String room) {
+        File[] drafts=directory.listFiles((dir,name)->name.startsWith(voicePrefix(room)) && name.endsWith(".sealed"));
+        if (drafts==null || drafts.length==0) return null;
+        Arrays.sort(drafts,(first,second)->first.getName().compareTo(second.getName()));
+        return drafts[0];
+    }
+
+    File saveVoiceDraft(String room,String id,JSONObject message) throws Exception {
+        String prefix=voicePrefix(room);
+        File[] existing=directory.listFiles((dir,name)->name.startsWith(prefix) && name.endsWith("-"+id+".sealed"));
+        if (existing!=null && existing.length>0) return existing[0];
+        File draft=new File(directory,prefix+System.currentTimeMillis()+"-"+id+".sealed");
+        AtomicFile file=new AtomicFile(draft);
+        FileOutputStream stream=file.startWrite();
+        try {
+            JSONObject data=new JSONObject().put("id",id).put("message",message);
+            stream.write(encrypt(draft.getName(),data.toString().getBytes(StandardCharsets.UTF_8)));
+            file.finishWrite(stream);
+            return draft;
+        } catch (Exception failure) {
+            file.failWrite(stream);
+            throw failure;
+        }
+    }
+
+    JSONObject readVoiceDraft(File draft) throws Exception {
+        byte[] clear=decrypt(draft.getName(),new AtomicFile(draft).readFully());
+        return new JSONObject(new String(clear,StandardCharsets.UTF_8));
+    }
+
     JSONObject room(String request) throws Exception {
         try (Cursor cursor=db.rawQuery("SELECT payload FROM room_context WHERE request_id=?",new String[]{request})) {
             return cursor.moveToFirst() ? new JSONObject(new String(decrypt("room:"+request,cursor.getBlob(0)),StandardCharsets.UTF_8)) : null;
@@ -143,7 +183,17 @@ final class E2eeLocalStore implements AutoCloseable {
         }
     }
 
-    void save(String room,String id,String author,JSONObject content,JSONObject pending) throws Exception {
+    void replacePin(String peer,String expected,JSONObject identity) throws Exception {
+        if (!peer.matches("[1-9][0-9]*") || !expected.matches("[a-f0-9]{64}")) throw new SecurityException("Kode lama belum tersedia.");
+        ContentValues value=new ContentValues();
+        value.put("fingerprint",E2eeProtocol.fingerprint(identity));
+        value.put("identity",encrypt("pin:"+peer,identity.toString().getBytes(StandardCharsets.UTF_8)));
+        if (db.update("pins",value,"peer=? AND fingerprint=?",new String[]{peer,expected})!=1) {
+            throw new SecurityException("Kode lama sudah berubah. Buka kembali info keamanan.");
+        }
+    }
+
+    boolean save(String room,String id,String author,JSONObject content,JSONObject pending) throws Exception {
         String context=room+":"+id+":"+author;
         String binary=content.optString("data","");
         JSONObject metadata=new JSONObject(content.toString());
@@ -159,8 +209,65 @@ final class E2eeLocalStore implements AutoCloseable {
         values.put("metadata",encrypt("message:"+context,metadata.toString().getBytes(StandardCharsets.UTF_8)));
         if (!binary.isEmpty()) values.put("attachment",encrypt("attachment:"+context,E2eeProtocol.unb64(binary)));
         if (pending!=null) values.put("outgoing",encrypt("outgoing:"+context,pending.toString().getBytes(StandardCharsets.UTF_8)));
-        long inserted=db.insertWithOnConflict("messages",null,values,SQLiteDatabase.CONFLICT_IGNORE);
-        if (inserted==-1 && !contains(room,id,author)) throw new IllegalStateException("Pesan belum tersimpan di perangkat.");
+        db.beginTransaction();
+        try {
+            long inserted=db.insertWithOnConflict("messages",null,values,SQLiteDatabase.CONFLICT_IGNORE);
+            if (inserted==-1 && !contains(room,id,author)) throw new IllegalStateException("Pesan belum tersimpan di perangkat.");
+            if (inserted!=-1 && pending==null && metadata.optJSONObject("delivery_route")!=null) {
+                db.execSQL("INSERT INTO secure_notify(room,id,author,created) VALUES(?,?,?,?)",
+                        new Object[]{room,id,author,now});
+            }
+            db.setTransactionSuccessful();
+            return inserted!=-1;
+        } finally { db.endTransaction(); }
+    }
+
+    String inboxCursor() {
+        try (Cursor cursor=db.rawQuery("SELECT value FROM secure_sync_state WHERE name='inbox_cursor'",null)) {
+            return cursor.moveToFirst()?cursor.getString(0):"";
+        }
+    }
+
+    void inboxCursor(String value) {
+        db.execSQL("INSERT OR REPLACE INTO secure_sync_state(name,value) VALUES('inbox_cursor',?)",new Object[]{value});
+    }
+
+    long receiptChecked(String peer,String id) {
+        try (Cursor cursor=db.rawQuery("SELECT checked FROM secure_receipt_check WHERE peer=? AND id=?",new String[]{peer,id})) {
+            return cursor.moveToFirst()?cursor.getLong(0):0;
+        }
+    }
+
+    void receiptChecked(String peer,String id,long when) {
+        db.execSQL("INSERT OR REPLACE INTO secure_receipt_check(peer,id,checked) VALUES(?,?,?)",new Object[]{peer,id,when});
+    }
+
+    List<JSONObject> pendingNotices() throws Exception {
+        List<JSONObject> items=new ArrayList<>();
+        List<String[]> unreadable=new ArrayList<>();
+        long cutoff=System.currentTimeMillis()-24*60*60*1000L;
+        db.execSQL("DELETE FROM secure_notify WHERE created<? OR EXISTS (SELECT 1 FROM secure_seen s WHERE s.sender=secure_notify.author AND s.id=secure_notify.id)",new Object[]{cutoff});
+        String sql="SELECT n.room,n.id,n.author,m.metadata FROM secure_notify n JOIN messages m "
+                +"ON n.room=m.room AND n.id=m.id AND n.author=m.author ORDER BY n.rowid LIMIT 12";
+        try (Cursor cursor=db.rawQuery(sql,null)) {
+            while (cursor.moveToNext()) {
+                String room=cursor.getString(0),id=cursor.getString(1),author=cursor.getString(2);
+                try {
+                    JSONObject message=new JSONObject(new String(decrypt("message:"+room+":"+id+":"+author,cursor.getBlob(3)),StandardCharsets.UTF_8));
+                    items.add(new JSONObject().put("room",room).put("id",id).put("author",author).put("message",message));
+                } catch (Exception unavailable) {
+                    unreadable.add(new String[]{room,id,author});
+                }
+            }
+        }
+        for (String[] key:unreadable) {
+            db.execSQL("UPDATE secure_notify SET rowid=(SELECT MAX(rowid)+1 FROM secure_notify) WHERE room=? AND id=? AND author=?",key);
+        }
+        return items;
+    }
+
+    void finishNotice(String room,String id,String author) {
+        db.execSQL("DELETE FROM secure_notify WHERE room=? AND id=? AND author=?",new Object[]{room,id,author});
     }
 
     boolean contains(String room,String id,String author) {
@@ -181,6 +288,66 @@ final class E2eeLocalStore implements AutoCloseable {
         }
         Collections.reverse(rows);
         return rows;
+    }
+
+    int receipt(String peer, String id) {
+        try (Cursor c=db.rawQuery("SELECT state FROM secure_receipts WHERE peer=? AND id=?",new String[]{peer,id})) {
+            return c.moveToFirst() ? c.getInt(0) : 1;
+        }
+    }
+
+    void applyReceipt(String peer, String id, int state) {
+        db.execSQL("INSERT OR IGNORE INTO secure_receipts(peer,id,state) VALUES(?,?,?)",new Object[]{peer,id,state});
+        db.execSQL("UPDATE secure_receipts SET state=? WHERE peer=? AND id=? AND state<?",new Object[]{state,peer,id,state});
+    }
+
+    boolean seen(String sender, String id) {
+        try (Cursor c=db.rawQuery("SELECT 1 FROM secure_seen WHERE sender=? AND id=?",new String[]{sender,id})) {
+            return c.moveToFirst();
+        }
+    }
+
+    boolean markSeen(String room, String sender, String id) {
+        if (!contains(room,id,sender)) return false;
+        ContentValues values = new ContentValues();
+        values.put("sender",sender);
+        values.put("id",id);
+        values.put("saved_at",System.currentTimeMillis());
+        return db.insertWithOnConflict("secure_seen",null,values,SQLiteDatabase.CONFLICT_IGNORE) != -1;
+    }
+
+    org.json.JSONArray pendingSeen() {
+        org.json.JSONArray items=new org.json.JSONArray();
+        long now=System.currentTimeMillis();
+        String sql="SELECT s.sender,s.id FROM secure_seen s LEFT JOIN secure_seen_retry r "
+                +"ON s.sender=r.sender AND s.id=r.id WHERE s.uploaded=0 AND s.saved_at>? "
+                +"AND (r.after_ms IS NULL OR r.after_ms<=?) ORDER BY s.rowid LIMIT 40";
+        try (Cursor c=db.rawQuery(sql,new String[]{
+                Long.toString(now-java.util.concurrent.TimeUnit.DAYS.toMillis(7)),Long.toString(now)})) {
+            while (c.moveToNext()) items.put(c.getString(0)+"-"+c.getString(1));
+        }
+        return items;
+    }
+
+    void seenFinished(org.json.JSONArray keys,int state) {
+        for (int i=0;keys!=null && i<keys.length();i++) {
+            String key=keys.optString(i);
+            int split=key.indexOf('-');
+            if (split<=0) continue;
+            String sender=key.substring(0,split),id=key.substring(split+1);
+            db.execSQL("UPDATE secure_seen SET uploaded=? WHERE sender=? AND id=?",new Object[]{state,sender,id});
+            db.execSQL("DELETE FROM secure_seen_retry WHERE sender=? AND id=?",new Object[]{sender,id});
+        }
+    }
+
+    void deferSeen(org.json.JSONArray keys) {
+        long after=System.currentTimeMillis()+30000L;
+        for (int i=0;keys!=null && i<keys.length();i++) {
+            String key=keys.optString(i);
+            int split=key.indexOf('-');
+            if (split>0) db.execSQL("INSERT OR REPLACE INTO secure_seen_retry(sender,id,after_ms) VALUES(?,?,?)",
+                    new Object[]{key.substring(0,split),key.substring(split+1),after});
+        }
     }
 
     byte[] attachment(String room,String id,String author) throws Exception {
@@ -214,7 +381,12 @@ final class E2eeLocalStore implements AutoCloseable {
 
     List<JSONObject> pending() throws Exception {
         List<JSONObject> items=new ArrayList<>();
-        try (Cursor cursor=db.rawQuery("SELECT room,id,author FROM messages WHERE outgoing IS NOT NULL ORDER BY time LIMIT 4",null)) {
+        String sql="SELECT m.room,m.id,m.author FROM messages m LEFT JOIN secure_send_retry r "
+                +"ON m.room=r.room AND m.id=r.id AND m.author=r.author WHERE m.outgoing IS NOT NULL AND m.failed=0 "
+                +"AND (r.after_ms IS NULL OR r.after_ms<=?) AND NOT EXISTS (SELECT 1 FROM messages earlier "
+                +"WHERE earlier.room=m.room AND earlier.outgoing IS NOT NULL AND earlier.failed=0 AND earlier.rowid<m.rowid) "
+                +"ORDER BY m.rowid LIMIT 4";
+        try (Cursor cursor=db.rawQuery(sql,new String[]{Long.toString(System.currentTimeMillis())})) {
             while (cursor.moveToNext()) {
                 String room=cursor.getString(0), id=cursor.getString(1), author=cursor.getString(2);
                 byte[] sealed = messageBlob("outgoing", room, id, author);
@@ -226,12 +398,65 @@ final class E2eeLocalStore implements AutoCloseable {
         return items;
     }
 
+    boolean hasOutgoing() {
+        try (Cursor cursor=db.rawQuery("SELECT 1 FROM messages WHERE outgoing IS NOT NULL AND failed=0 LIMIT 1",null)) {
+            return cursor.moveToFirst();
+        }
+    }
+
+    void deferSend(String room,String id,String author,long wait) {
+        db.execSQL("INSERT OR REPLACE INTO secure_send_retry(room,id,author,after_ms) VALUES(?,?,?,?)",
+                new Object[]{room,id,author,System.currentTimeMillis()+wait});
+    }
+
+    boolean networkSendFailed(String room,String id,String author) {
+        db.beginTransaction();
+        try {
+            String[] key={room,id,author};
+            db.execSQL("INSERT OR IGNORE INTO secure_send_failures(room,id,author,attempts) VALUES(?,?,?,0)",key);
+            db.execSQL("UPDATE secure_send_failures SET attempts=attempts+1 WHERE room=? AND id=? AND author=?",key);
+            int attempts;
+            try (Cursor row=db.rawQuery("SELECT attempts FROM secure_send_failures WHERE room=? AND id=? AND author=?",key)) {
+                attempts=row.moveToFirst()?row.getInt(0):1;
+            }
+            if (attempts>=5) failed(room,id,author);
+            else deferSend(room,id,author,Math.min(120000L,10000L<<attempts));
+            db.setTransactionSuccessful();
+            return attempts>=5;
+        } finally { db.endTransaction(); }
+    }
+
+    private void clearSendRetry(String room,String id,String author) {
+        db.execSQL("DELETE FROM secure_send_retry WHERE room=? AND id=? AND author=?",new Object[]{room,id,author});
+        db.execSQL("DELETE FROM secure_send_failures WHERE room=? AND id=? AND author=?",new Object[]{room,id,author});
+    }
+
     void sent(String room,String id,String author) {
         db.execSQL("UPDATE messages SET outgoing=NULL WHERE room=? AND id=? AND author=?",new String[]{room,id,author});
+        clearSendRetry(room,id,author);
     }
 
     void failed(String room,String id,String author) {
-        db.execSQL("UPDATE messages SET failed=1,outgoing=NULL WHERE room=? AND id=? AND author=?",new String[]{room,id,author});
+        db.execSQL("UPDATE messages SET failed=1 WHERE room=? AND id=? AND author=?",new String[]{room,id,author});
+        clearSendRetry(room,id,author);
+    }
+
+    boolean retry(String room,String id,String author,String fingerprint) throws Exception {
+        db.beginTransaction();
+        try {
+            byte[] encoded=messageBlob("outgoing",room,id,author);
+            if (encoded==null) return false;
+            JSONObject request=new JSONObject(new String(
+                    decrypt("outgoing:"+room+":"+id+":"+author,encoded),StandardCharsets.UTF_8));
+            if (!fingerprint.equals(request.optString("peer_fingerprint"))) return false;
+            ContentValues values=new ContentValues();
+            values.put("failed",0);
+            boolean updated=db.update("messages",values,"room=? AND id=? AND author=? AND failed=1",
+                    new String[]{room,id,author})==1;
+            if (updated) clearSendRetry(room,id,author);
+            db.setTransactionSuccessful();
+            return updated;
+        } finally { db.endTransaction(); }
     }
 
     @Override public void close() { db.close(); }

@@ -16,11 +16,18 @@ final class E2eeApi {
     private static final String ENDPOINT = "https://transiva.my.id/server/chat_e2ee_native.php";
     static final class HttpFailure extends Exception {
         final int status;
-        HttpFailure(int status,String message) {super(message);this.status=status;}
+        final String code, ownFingerprint;
+        HttpFailure(int status,JSONObject response) {
+            super(response.optString("message","Layanan chat aman belum tersedia."));
+            this.status=status;
+            code=response.optString("code");
+            ownFingerprint=response.optString("own_fingerprint");
+        }
     }
     private final Context context;
     final String uid;
     private final String token;
+    private volatile java.security.PrivateKey signingKey;
 
     E2eeApi(Context context) {
         this.context=context.getApplicationContext();
@@ -31,6 +38,10 @@ final class E2eeApi {
             throw new IllegalStateException("Silakan masuk kembali.");
         }
     }
+
+    boolean online() { return E2eeChatControls.online(context); }
+
+    boolean isStaff() { return token.startsWith("staff_"); }
 
     boolean isCurrent() {
         SessionManager session = new SessionManager(context);
@@ -45,8 +56,9 @@ final class E2eeApi {
         requireCurrent();
         HttpURLConnection connection=(HttpURLConnection)new URL(ENDPOINT).openConnection();
         connection.setInstanceFollowRedirects(false);
-        connection.setConnectTimeout(8500);
-        connection.setReadTimeout(14000);
+        boolean typing = "typing".equals(body.optString("action"));
+        connection.setConnectTimeout(typing ? 2400 : 8500);
+        connection.setReadTimeout(typing ? 3000 : 14000);
         connection.setRequestMethod("POST");
         connection.setDoOutput(true);
         connection.setUseCaches(false);
@@ -54,10 +66,21 @@ final class E2eeApi {
         connection.setRequestProperty("Authorization","Bearer "+token);
         connection.setRequestProperty("X-App-Scope",SCOPE);
         connection.setRequestProperty("X-Device-UUID",DeviceIdentityManager.getInstallationUuid(context));
+        String transfer=null;
         try {
             byte[] bytes=body.toString().getBytes(StandardCharsets.UTF_8);
+            if (!isStaff()) signRequest(connection,bytes);
             connection.setFixedLengthStreamingMode(bytes.length);
-            try (OutputStream out=connection.getOutputStream()) {out.write(bytes);}
+            transfer="send".equals(body.optString("action")) && bytes.length>32000
+                    ? E2eeChatControls.transferKey(uid,body.optString("id")) : null;
+            try (OutputStream out=connection.getOutputStream()) {
+                for (int offset=0; offset<bytes.length;) {
+                    int count=Math.min(32768,bytes.length-offset);
+                    out.write(bytes,offset,count);
+                    offset+=count;
+                    if (transfer!=null) E2eeChatControls.transfer(transfer,Math.min(99,offset*100/bytes.length));
+                }
+            }
             int code=connection.getResponseCode();
             try (InputStream in=code>=200 && code<300 ? connection.getInputStream() : connection.getErrorStream();
                  ByteArrayOutputStream output=new ByteArrayOutputStream()) {
@@ -70,10 +93,38 @@ final class E2eeApi {
                 }
                 requireCurrent();
                 JSONObject json=new JSONObject(new String(output.toByteArray(),StandardCharsets.UTF_8));
-                if (!json.optBoolean("success")) throw new HttpFailure(code,json.optString("message","Layanan chat aman belum tersedia."));
+                if (!json.optBoolean("success")) throw new HttpFailure(code,json);
                 return json;
             }
-        } finally { connection.disconnect(); }
+        } finally {
+            if (transfer!=null) E2eeChatControls.transfer(transfer,null);
+            connection.disconnect();
+        }
+    }
+
+    private void signRequest(HttpURLConnection connection,byte[] body) throws Exception {
+        java.security.PrivateKey key=signingKey;
+        if (key==null) {
+            java.security.KeyStore store=java.security.KeyStore.getInstance("AndroidKeyStore");
+            store.load(null);
+            key=(java.security.PrivateKey)store.getKey("transiva.e2ee.sign."+uid,null);
+            if (key==null) return;
+            signingKey=key;
+        }
+        String time=Long.toString(System.currentTimeMillis()/1000L);
+        String bodyHash=hex(java.security.MessageDigest.getInstance("SHA-256").digest(body));
+        String signed="transiva-chat-device-v1\n"+time+"\n"+E2eeProtocol.hexHash(token)+"\n"+bodyHash;
+        java.security.Signature proof=java.security.Signature.getInstance("SHA256withECDSA");
+        proof.initSign(key);
+        proof.update(signed.getBytes(StandardCharsets.UTF_8));
+        connection.setRequestProperty("X-E2EE-Time",time);
+        connection.setRequestProperty("X-E2EE-Proof",E2eeProtocol.b64(proof.sign()));
+    }
+
+    private static String hex(byte[] hash) {
+        StringBuilder value=new StringBuilder(hash.length*2);
+        for(byte b:hash) value.append(Character.forDigit((b>>4)&15,16)).append(Character.forDigit(b&15,16));
+        return value.toString();
     }
 
     static JSONObject route(Intent intent,String kind) throws Exception {

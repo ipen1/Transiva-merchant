@@ -2,17 +2,18 @@ package com.transiva.app;
 
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.media.MediaDataSource;
 import android.media.MediaPlayer;
+import android.widget.ImageView;
+import android.content.Intent;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.view.Gravity;
 import android.view.View;
-import android.widget.ImageView;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -20,9 +21,7 @@ import android.widget.Toast;
 
 import org.json.JSONObject;
 
-import java.io.ByteArrayOutputStream;
 import java.io.File;
-import java.io.FileInputStream;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.LinkedHashMap;
@@ -33,27 +32,39 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 final class E2eeEntry implements View.OnAttachStateChangeListener {
+    private static final ExecutorService THUMBNAILS=Executors.newSingleThreadExecutor();
     private static final ExecutorService IO = Executors.newFixedThreadPool(2);
-    private static final ExecutorService THUMBNAILS = Executors.newSingleThreadExecutor();
     private static final java.util.Set<E2eeEntry> OPEN = new java.util.HashSet<>();
     private static final Handler UI = new Handler(Looper.getMainLooper());
-    private static final String SECURE = "Pesan baru di percakapan ini dilindungi enkripsi end-to-end";
     private static final String CHECKING = "Menyiapkan chat terenkripsi…";
-    private static final String LEGACY = "Mode cadangan • chat ini tanpa enkripsi end-to-end";
 
     interface Renderer { void add(JSONObject message); }
 
     private final Activity host;
+    private android.media.MediaPlayer audio;
+    private TextView audioButton;
+
     private final LinearLayout rows;
     private final ScrollView scroll;
     private final TextView banner;
+    private final E2eeTyping typing;
+    private final E2eeChatControls chatControls;
+    private final E2eeRecovery recovery;
+
     private final Renderer renderer;
     private final Intent context;
     private final String kind;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Map<String, Rendered> displayed = new LinkedHashMap<>();
     private final Runnable tick = this::refresh;
-    private final android.view.ViewTreeObserver.OnScrollChangedListener earlierScroll = this::loadEarlierOnScroll;
+    private final Runnable visibleRead = this::reportVisible;
+    private final java.util.Set<String> queuedSeen = new java.util.HashSet<>();
+    private final android.view.ViewTreeObserver.OnScrollChangedListener earlierScroll = () -> {
+        loadEarlierOnScroll();
+        scheduleVisible();
+        chatControlsScroll();
+    };
+    private final android.view.ViewTreeObserver.OnWindowFocusChangeListener focusChanged = focused -> scheduleVisible();
     private volatile E2eeApi session;
     private volatile JSONObject route;
     private volatile JSONObject room;
@@ -71,45 +82,55 @@ final class E2eeEntry implements View.OnAttachStateChangeListener {
     private boolean hasOlder;
     private boolean loadingOlder;
     private volatile int generation;
-    private MediaPlayer audio;
-    private TextView audioButton;
 
     private static final class Rendered {
         final View view;
-        final String state;
+        String state;
+        final String author;
+        final String id;
 
-        Rendered(View view, String state) {
+        Rendered(View view, String state, String author, String id) {
             this.view = view;
             this.state = state;
+            this.author = author;
+            this.id = id;
         }
     }
 
     static E2eeEntry attach(Activity host, LinearLayout page, ScrollView scroll, LinearLayout rows,
-                            String kind, Renderer renderer) {
-        return new E2eeEntry(host, page, scroll, rows, host.getIntent(), kind, renderer);
+                            EditText input, String kind, Renderer renderer) {
+        return new E2eeEntry(host, page, scroll, rows, input, host.getIntent(), kind, renderer);
     }
 
     static E2eeEntry barber(Activity host, LinearLayout page, ScrollView scroll, LinearLayout rows,
-                            long order, Renderer renderer) {
-        return new E2eeEntry(host, page, scroll, rows, new Intent().putExtra("order_id", order), "barber", renderer);
+                            EditText input, long order, Renderer renderer) {
+        return new E2eeEntry(host, page, scroll, rows, input, new Intent().putExtra("order_id", order), "barber", renderer);
     }
 
     private E2eeEntry(Activity host, LinearLayout page, ScrollView scroll, LinearLayout rows,
-                      Intent context, String kind, Renderer renderer) {
+                      EditText input, Intent context, String kind, Renderer renderer) {
         this.host = host;
         this.rows = rows;
         this.scroll = scroll;
         this.context = context;
         this.kind = kind;
         this.renderer = renderer;
-        banner = new TextView(host);
+        banner = ChatRoomUi.security(host);
         banner.setText(CHECKING);
-        banner.setTextSize(11);
-        banner.setGravity(Gravity.CENTER);
-        banner.setPadding(dp(12), dp(7), dp(12), dp(7));
+        recovery=new E2eeRecovery(host,banner,() -> {
+            nextProbe=0;
+            registered="";
+            main.removeCallbacks(tick);
+            main.post(tick);
+        });
         int index = page.indexOfChild(scroll);
-        page.addView(banner, index < 0 ? Math.min(1, page.getChildCount()) : index,
-                new LinearLayout.LayoutParams(-1, -2));
+        LinearLayout.LayoutParams badge = new LinearLayout.LayoutParams(-2,-2);
+        badge.gravity=Gravity.CENTER_HORIZONTAL;
+        badge.setMargins(dp(10),dp(4),dp(10),dp(5));
+        page.addView(banner, index < 0 ? Math.min(1, page.getChildCount()) : index,badge);
+        chatControls=new E2eeChatControls(host,page,scroll,banner);
+        typing = new E2eeTyping(rows,scroll,input,() -> session,this::typingRoute,
+                () -> secureActive() && !blocked && room.optBoolean("writable"));
         banner.addOnAttachStateChangeListener(this);
     }
 
@@ -117,6 +138,8 @@ final class E2eeEntry implements View.OnAttachStateChangeListener {
         UI.post(() -> {
             for (E2eeEntry chat : OPEN) {
                 if (!chat.secureActive()) continue;
+                chat.typing.pulse();
+                chat.showHistoryNow();
                 chat.main.removeCallbacks(chat.tick);
                 chat.main.post(chat.tick);
             }
@@ -126,7 +149,9 @@ final class E2eeEntry implements View.OnAttachStateChangeListener {
     @Override public void onViewAttachedToWindow(View view) {
         OPEN.add(this);
         scroll.getViewTreeObserver().addOnScrollChangedListener(earlierScroll);
+        scroll.getViewTreeObserver().addOnWindowFocusChangeListener(focusChanged);
         active = true;
+        typing.attach();
         main.post(tick);
     }
 
@@ -134,11 +159,18 @@ final class E2eeEntry implements View.OnAttachStateChangeListener {
         OPEN.remove(this);
         if (scroll.getViewTreeObserver().isAlive()) {
             scroll.getViewTreeObserver().removeOnScrollChangedListener(earlierScroll);
+            scroll.getViewTreeObserver().removeOnWindowFocusChangeListener(focusChanged);
         }
         active = false;
+        typing.detach();
+        stopAudio();
         generation++;
         main.removeCallbacks(tick);
-        stopAudio();
+        main.removeCallbacks(visibleRead);
+    }
+
+    private void chatControlsScroll() {
+        chatControls.onScroll();
     }
 
     private void loadEarlierOnScroll() {
@@ -161,6 +193,16 @@ final class E2eeEntry implements View.OnAttachStateChangeListener {
         return current() && state != null && state.optBoolean("enabled");
     }
 
+    private JSONObject typingRoute() {
+        JSONObject state=room;
+        JSONObject target=route;
+        if (state==null || target==null) return null;
+        try {
+            return new JSONObject(target.toString()).put("expected_room",state.getString("room"))
+                    .put("expected_peer",state.getString("peer"));
+        } catch (org.json.JSONException incomplete) { return null; }
+    }
+
     private boolean current() {
         return session != null && session.isCurrent();
     }
@@ -177,6 +219,7 @@ final class E2eeEntry implements View.OnAttachStateChangeListener {
             if (session != null) {
                 for (Rendered row : displayed.values()) rows.removeView(row.view);
                 displayed.clear();
+                chatControls.reset();
                 room = null;
                 historyRoom = "";
                 legacy = false;
@@ -210,12 +253,16 @@ final class E2eeEntry implements View.OnAttachStateChangeListener {
             boolean keyChanged = false;
             boolean probeOk = false;
             boolean ready = false;
+            String replacement="";
             try {
                 owner.requireCurrent();
-                if (state == null) {
+                if (state == null && !owner.isStaff()) {
                     try (E2eeLocalStore local = new E2eeLocalStore(host, owner.uid)) {
                         state = local.room(cacheKey());
-                        if (state != null) localRoom = state.optString("room");
+                        if (state != null) {
+                            localRoom = state.optString("room");
+                            postLocal(owner, state, localRoom, requestGeneration, limit);
+                        }
                     }
                 }
                 if (probe) {
@@ -224,20 +271,33 @@ final class E2eeEntry implements View.OnAttachStateChangeListener {
                     if (result.optBoolean("enabled") && !owner.uid.equals(result.optString("self"))) {
                         throw new SecurityException("Akun chat berubah.");
                     }
+                    if (!result.optBoolean("enabled") && !localRoom.isEmpty()) {
+                        result.put("secure_paused",true);
+                    }
                     state = result;
                     probeOk = true;
                 }
-                try (E2eeLocalStore local = new E2eeLocalStore(host, owner.uid)) {
-                    if (state != null && state.optBoolean("enabled")) {
+                if (!owner.isStaff() && state != null && state.optBoolean("enabled")) {
+                    try (E2eeLocalStore local = new E2eeLocalStore(host, owner.uid)) {
                         state = new JSONObject(state.toString());
                         localRoom = state.getString("room");
                         String ownFingerprint = E2eeProtocol.fingerprint(local.identity);
                         if (!probeOk && ownFingerprint.equals(state.optString("registered_device"))) {
                             enrollment = ownFingerprint;
                         }
-                        if (!ownFingerprint.equals(enrollment) && probeOk) {
-                            E2eeSync.register(owner, local);
-                            enrollment = ownFingerprint;
+                        String serverDevice=state.optString("own_fingerprint");
+                        if (probeOk && !serverDevice.isEmpty() && !ownFingerprint.equals(serverDevice)) {
+                            replacement=serverDevice;
+                            enrollment="";
+                        }
+                        if (replacement.isEmpty() && !ownFingerprint.equals(enrollment) && probeOk) {
+                            try {
+                                E2eeSync.register(owner, local);
+                                enrollment = ownFingerprint;
+                            } catch (E2eeApi.HttpFailure error) {
+                                if (!"E2EE_DEVICE_RECOVERY".equals(error.code)) throw error;
+                                replacement=error.ownFingerprint;
+                            }
                         }
                         try {
                             ready = prepareKeys(local, state, enrollment);
@@ -248,9 +308,6 @@ final class E2eeEntry implements View.OnAttachStateChangeListener {
                             owner.requireCurrent();
                             local.saveRoom(cacheKey(), state);
                         }
-                    } else if (probeOk) {
-                        // Clear online fallback from the offline cache. A failed probe never permits legacy sends.
-                        local.saveRoom(cacheKey(), new JSONObject().put("room", localRoom));
                     }
                 }
             } catch (Exception unavailable) {
@@ -269,6 +326,7 @@ final class E2eeEntry implements View.OnAttachStateChangeListener {
                         catch (SecurityException changed) { keyChanged = true; }
                     }
                     items = local.messages(localRoom, limit + 1);
+                    if (state != null) E2eeSync.statuses(owner,local,state.optString("peer"),items);
                 } catch (Exception unavailable) { /* Retry on the next refresh. */ }
             }
 
@@ -279,6 +337,7 @@ final class E2eeEntry implements View.OnAttachStateChangeListener {
             final boolean fresh = probeOk;
             final boolean trustChanged = keyChanged;
             final boolean keysReady = ready;
+            final String recoveryKey=replacement;
             main.post(() -> {
                 working = false;
                 if (!active || host.isDestroyed() || generation != requestGeneration || !owner.isCurrent()) {
@@ -286,33 +345,74 @@ final class E2eeEntry implements View.OnAttachStateChangeListener {
                     return;
                 }
                 started = true;
+                if (room!=null && result!=null &&
+                        (!room.optString("room").equals(result.optString("room"))
+                            || !room.optString("peer").equals(result.optString("peer")))) typing.incomingMessage();
                 room = result;
                 registered = device;
+                if (probe) recovery.update(owner,route,result,recoveryKey,trustChanged);
                 if (probe) {
                     nextProbe = SystemClock.elapsedRealtime() + (fresh && keysReady ? 60000 : 10000);
-                    if (fresh) legacy = !result.optBoolean("enabled");
+                    if (probe) legacy = fresh && !result.optBoolean("enabled") && !result.optBoolean("secure_paused") && !result.optBoolean("staff_chat_read_only");
                 }
                 blocked = trustChanged;
                 boolean secure = result != null && result.optBoolean("enabled");
-                if (legacy) banner.setText(LEGACY);
-                else if (trustChanged) banner.setText("Identitas perangkat kontak berubah. Chat aman dijeda.");
-                else if (secure && keysReady) banner.setText(SECURE);
-                else if (secure) banner.setText("Chat terenkripsi • menunggu perangkat kontak siap");
-                else banner.setText(CHECKING);
+                ChatRoomUi.secureLabel(banner,E2eeChatControls.label(result,secure && keysReady,legacy,
+                        trustChanged,recovery.needsTransfer(),E2eeChatControls.online(host)),secure && keysReady && !trustChanged);
                 if (!historyRoom.equals(savedRoom)) {
                     for (Rendered row : displayed.values()) rows.removeView(row.view);
                     displayed.clear();
+                chatControls.reset();
                     historyRoom = savedRoom;
+                    queuedSeen.clear();
                 }
+        
                 if (history != null) {
                     hasOlder = history.size() > limit;
                     if (hasOlder) history.remove(0);
                     render(history, owner.uid, paginate);
                 }
                 if (paginate) loadingOlder = false;
-                main.postDelayed(tick, secure && keysReady ? 20000 : 10000);
+                boolean outstanding = false;
+                if (history!=null) for (JSONObject row:history) {
+                    if (owner.uid.equals(row.optString("author")) && !row.optBoolean("failed") && row.optInt("receipt",1)<3) {
+                        if (System.currentTimeMillis()-row.optLong("local_time")<300000L) outstanding=true;
+                    }
+                }
+                main.removeCallbacks(tick);
+                main.postDelayed(tick, secure && keysReady ? (outstanding ? 3500 : 12000) : 7500);
+                scheduleVisible();
             });
         });
+    }
+
+    private void showHistoryNow() {
+        E2eeApi owner = session;
+        JSONObject state = room;
+        String localRoom = historyRoom;
+        if (owner==null || state==null || localRoom.isEmpty()) return;
+        int version=generation, limit=historyLimit;
+        IO.execute(() -> postLocal(owner,state,localRoom,version,limit));
+    }
+
+    private void postLocal(E2eeApi owner,JSONObject state,String localRoom,int version,int limit) {
+        if (localRoom.isEmpty()) return;
+        try (E2eeLocalStore store=new E2eeLocalStore(host,owner.uid)) {
+            owner.requireCurrent();
+            List<JSONObject> items=store.messages(localRoom,limit);
+            String peer=state.optString("peer");
+            for (JSONObject message:items) {
+                if (owner.uid.equals(message.optString("author"))) {
+                    message.put("receipt",store.receipt(peer,message.getString("id")));
+                }
+            }
+            main.post(() -> {
+                if (!active || generation!=version || !owner.isCurrent() || (!historyRoom.isEmpty() && !historyRoom.equals(localRoom))) return;
+                historyRoom=localRoom;
+                render(items,owner.uid,false);
+                scheduleVisible();
+            });
+        } catch (Exception unavailable) { /* A later sync still refreshes the transcript. */ }
     }
 
     private String cacheKey() throws Exception {
@@ -341,37 +441,6 @@ final class E2eeEntry implements View.OnAttachStateChangeListener {
         }, accepted, complete);
     }
 
-    boolean sendVoice(File file, long duration, Runnable accepted, Runnable complete) {
-        return submit(() -> {
-            try (FileInputStream in = new FileInputStream(file); ByteArrayOutputStream output = new ByteArrayOutputStream()) {
-                byte[] chunk = new byte[8192];
-                for (int n; (n = in.read(chunk)) != -1; ) {
-                    if (output.size() + n > E2eeProtocol.MAX_ATTACHMENT) {
-                        throw new IllegalArgumentException("Rekaman terlalu panjang untuk chat terenkripsi.");
-                    }
-                    output.write(chunk, 0, n);
-                }
-                return attachment("voice", output.toByteArray()).put("duration", duration);
-            }
-        }, accepted, complete);
-    }
-
-    // Called after the existing image processor has generated the preview and full-size photo.
-    boolean queuePhoto(byte[] full, byte[] preview) throws Exception {
-        if (usesLegacy()) return false;
-        byte[] bytes = full.length <= E2eeProtocol.MAX_ATTACHMENT ? full : preview;
-        enqueue(attachment("image", bytes));
-        main.post(() -> { main.removeCallbacks(tick); refresh(); });
-        return true;
-    }
-
-    private static JSONObject attachment(String type, byte[] bytes) throws Exception {
-        if (bytes.length == 0 || bytes.length > E2eeProtocol.MAX_ATTACHMENT) {
-            throw new IllegalArgumentException("Lampiran terlalu besar untuk chat terenkripsi.");
-        }
-        return new JSONObject().put("type", type).put("data", E2eeProtocol.b64(bytes));
-    }
-
     private interface Content { JSONObject read() throws Exception; }
 
     private boolean submit(Content payload, Runnable accepted, Runnable complete) {
@@ -382,7 +451,7 @@ final class E2eeEntry implements View.OnAttachStateChangeListener {
         IO.execute(() -> {
             String error = null;
             try { enqueue(payload.read()); }
-            catch (Exception failure) { error = safeError(failure); }
+            catch (Exception failure) { error = E2eeChatControls.safeError(failure); }
             final String reason = error;
             main.post(() -> {
                 pendingSend = false;
@@ -390,7 +459,10 @@ final class E2eeEntry implements View.OnAttachStateChangeListener {
                     complete.run();
                     return;
                 }
-                if (reason == null) accepted.run();
+                if (reason == null) {
+                    accepted.run();
+                    showHistoryNow();
+                }
                 else Toast.makeText(host, reason, Toast.LENGTH_LONG).show();
                 complete.run();
                 main.removeCallbacks(tick);
@@ -400,12 +472,11 @@ final class E2eeEntry implements View.OnAttachStateChangeListener {
         return true;
     }
 
-    private static String safeError(Exception failure) {
-        return failure instanceof IllegalArgumentException || failure instanceof SecurityException
-                ? failure.getMessage() : "Pesan terenkripsi belum dapat disimpan. Coba lagi.";
+    private void enqueue(JSONObject payload) throws Exception {
+        enqueue(payload,java.util.UUID.randomUUID().toString().replace("-",""));
     }
 
-    private void enqueue(JSONObject payload) throws Exception {
+    private void enqueue(JSONObject payload,String id) throws Exception {
         E2eeApi owner = session;
         JSONObject state = room;
         if (!active || owner == null || blocked || state == null || !state.optBoolean("enabled")
@@ -413,7 +484,7 @@ final class E2eeEntry implements View.OnAttachStateChangeListener {
             throw new SecurityException("Chat aman belum siap. Coba lagi saat perangkat kontak terhubung.");
         }
         if (!state.optBoolean("writable")) throw new SecurityException("Percakapan ini hanya dapat dibaca.");
-        E2eeSync.queue(host, owner, route, state, payload);
+        E2eeSync.queue(host, owner, route, state, payload,id);
         try { E2eeWorker.refresh(host, true); }
         catch (RuntimeException unavailable) { /* The local outbox will retry on refresh. */ }
     }
@@ -434,15 +505,24 @@ final class E2eeEntry implements View.OnAttachStateChangeListener {
         int scrollBefore = scroll.getScrollY();
         View nextSecure = null;
         boolean changed = false;
+        int incoming=0;
+        boolean alreadyLoaded=!displayed.isEmpty();
         for (int i = history.size() - 1; i >= 0; i--) {
             JSONObject row = history.get(i);
             String identifier = row.optString("author") + "-" + row.optString("id");
-            String state = row.optBoolean("failed") ? "Gagal dikirim"
-                    : row.optBoolean("pending") ? "Dalam antrean" : "";
+            String state = row.optBoolean("failed") ? "failed"
+                    : row.optBoolean("pending") ? "queued" : Integer.toString(row.optInt("receipt",1));
             Rendered existing = displayed.get(identifier);
             if (existing != null && existing.view.getParent() == rows) {
-                if (state.equals(existing.state)) {
+                if (state.equals(existing.state) || (!"queued".equals(state) && E2eeChatControls.receiptRank(state)<E2eeChatControls.receiptRank(existing.state))) {
                     nextSecure = existing.view;
+                    continue;
+                }
+                TextView receipt=existing.view.findViewById(ChatRoomUi.SECURE_RECEIPT_ID);
+                if (receipt!=null && owner.equals(existing.author) && E2eeChatControls.receiptRank(existing.state)>=2 && E2eeChatControls.receiptRank(state)>=2) {
+                    receiptStatus(receipt,state);
+                    existing.state=state;
+                    nextSecure=existing.view;
                     continue;
                 }
             }
@@ -475,6 +555,12 @@ final class E2eeEntry implements View.OnAttachStateChangeListener {
                 renderer.add(row);
                 if (rows.getChildCount() == 0) continue;
                 View view = rows.getChildAt(rows.getChildCount() - 1);
+                ChatRoomUi.keepLocal(view);
+                if (mine) E2eeChatControls.row(host,view,state,row,session,room,() -> {
+                    showHistoryNow();
+                    main.removeCallbacks(tick);
+                    main.post(tick);
+                });
                 int next = rows.indexOfChild(nextSecure);
                 int destination = index >= 0 ? index : next;
                 if (destination >= 0 && destination < rows.getChildCount() - 1) {
@@ -483,14 +569,19 @@ final class E2eeEntry implements View.OnAttachStateChangeListener {
                 }
                 if (existing != null && anchor == existing.view) anchor = view;
                 nextSecure = view;
-                displayed.put(identifier, new Rendered(view, state));
+                displayed.put(identifier, new Rendered(view, state, row.optString("author"), row.optString("secure_message_id")));
                 changed = true;
+                if (!paginate && existing==null && !mine) {
+                    typing.incomingMessage();
+                    incoming++;
+                }
             } catch (Exception invalid) { /* A damaged row must not hide the rest of the conversation. */ }
         }
+        if (alreadyLoaded) chatControls.newMessages(incoming,nearBottom);
         if (changed && anchor != null) {
             View stableRow = anchor;
             rows.post(() -> scroll.scrollTo(0, Math.max(0, scrollBefore + stableRow.getTop() - anchorTop)));
-        } else if (changed && nearBottom) scroll.post(() -> scroll.fullScroll(View.FOCUS_DOWN));
+        } else if (changed && nearBottom) ChatRoomUi.followLatest(scroll);
     }
 
     private static long displayId(String id) {
@@ -498,6 +589,79 @@ final class E2eeEntry implements View.OnAttachStateChangeListener {
     }
 
     static boolean localId(long id) { return id >= (1L << 60); }
+
+    private void scheduleVisible() {
+        main.removeCallbacks(visibleRead);
+        if (active && scroll.hasWindowFocus() && !historyRoom.isEmpty()) main.postDelayed(visibleRead,700);
+    }
+
+    private void reportVisible() {
+        E2eeApi owner=session;
+        if (!active || owner==null || !owner.isCurrent() || !scroll.hasWindowFocus() || !scroll.isShown()) return;
+        android.os.PowerManager power=host.getSystemService(android.os.PowerManager.class);
+        if (power==null || !power.isInteractive()) return;
+        String room=historyRoom;
+        java.util.ArrayList<Rendered> seen=new java.util.ArrayList<>();
+        android.graphics.Rect area=new android.graphics.Rect();
+        for (Rendered row: displayed.values()) {
+            if (row.author.equals(owner.uid) || row.view.getParent()!=rows
+                    || !row.view.getGlobalVisibleRect(area) || area.height()<Math.min(row.view.getHeight(),dp(32))
+                    || area.height()<=0 || !queuedSeen.add(row.author+"-"+row.id)) continue;
+            seen.add(row);
+        }
+        if (seen.isEmpty()) return;
+        IO.execute(() -> {
+            try (E2eeLocalStore local = new E2eeLocalStore(host,owner.uid)) {
+                owner.requireCurrent();
+                boolean changed=false;
+                for (Rendered row:seen) changed |= local.markSeen(room,row.author,row.id);
+                if (changed) E2eeWorker.refresh(host,true);
+                for (Rendered row:seen) E2eeWorker.dismissPreview(host,owner,room,row.id);
+            } catch (Exception retry) {
+                main.post(() -> {for (Rendered row:seen) queuedSeen.remove(row.author+"-"+row.id);});
+            }
+        });
+    }
+
+    static void receipt(TextView view,JSONObject msg,boolean mine) {
+        if (!mine || !secureRow(msg)) return;
+        view.setId(ChatRoomUi.SECURE_RECEIPT_ID);
+        view.setSaveEnabled(false);
+        receiptStatus(view,msg.optString("secure_state"));
+    }
+
+    private static void receiptStatus(TextView view,String state) {
+        String existing=view.getText().toString();
+        int marker=existing.indexOf("  ");
+        String time=marker>=0?existing.substring(0,marker):existing;
+        String symbol,label;
+        switch(state) {
+            case "queued": symbol="◷"; label="Dalam antrean"; break;
+            case "failed": symbol="!"; label="Gagal dikirim"; break;
+            case "2": symbol="✓✓"; label="Diterima perangkat"; break;
+            case "3": symbol="✓✓"; label="Sudah dibaca"; break;
+            default: symbol="✓"; label="Diterima server"; break;
+        }
+        android.text.SpannableString text=new android.text.SpannableString(time+"  "+symbol);
+        int color="3".equals(state)?0xff66efff:"failed".equals(state)?0xffffb2ae:0xffe0ebff;
+        text.setSpan(new android.text.style.ForegroundColorSpan(color),text.length()-symbol.length(),
+                text.length(),android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        view.setText(text);
+        view.setContentDescription(time+" "+label);
+    }
+
+    static void markPreviewRead(android.content.Context context,String room,String id,String author) {
+        android.content.Context app=context.getApplicationContext();
+        E2eeApi owner;
+        try { owner=new E2eeApi(app); } catch (Exception unavailable) { return; }
+        IO.execute(() -> {
+            try (E2eeLocalStore local=new E2eeLocalStore(app,owner.uid)) {
+                owner.requireCurrent();
+                if (local.markSeen(room,author,id)) E2eeWorker.refresh(app,true);
+                E2eeWorker.dismissPreview(app,owner,room,id);
+            } catch (Exception unavailable) { /* The room can report its visible rows on open. */ }
+        });
+    }
 
     static boolean secureRow(JSONObject message) {
         return message.has("secure_message_id");

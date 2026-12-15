@@ -15,42 +15,62 @@ final class E2eeSync {
         return api.request(new JSONObject(local.identity.toString()).put("action","register"));
     }
 
-    static void flush(E2eeApi api,E2eeLocalStore local) throws Exception {
-        for (JSONObject item:local.pending()) {
-            try {
-                JSONObject result=api.request(item.getJSONObject("payload"));
-                if (!item.getString("id").equals(result.optString("id"))) {
-                    if (result.has("enabled") && !result.optBoolean("enabled")) {
-                        local.failed(item.getString("room"),item.getString("id"),item.getString("author"));
-                        continue;
+    static boolean flush(E2eeApi api,E2eeLocalStore local) throws Exception {
+        boolean deferred=false;
+        for (int round=0;round<3;round++) {
+            java.util.List<JSONObject> queue=local.pending();
+            if (queue.isEmpty()) return deferred || local.hasOutgoing();
+            for (JSONObject item:queue) {
+                String room=item.getString("room"),id=item.getString("id"),author=item.getString("author");
+                try {
+                    JSONObject result=api.request(item.getJSONObject("payload"));
+                    if (id.equals(result.optString("id"))) local.sent(room,id,author);
+                    else if (result.has("enabled") && !result.optBoolean("enabled")) local.failed(room,id,author);
+                    else throw new IllegalStateException("Pengiriman belum terkonfirmasi.");
+                } catch (E2eeApi.HttpFailure error) {
+                    if (error.status==429 || "E2EE_DEVICE_PROOF".equals(error.code)
+                            || (error.status==409 && error.getMessage().startsWith("Antrean penerima penuh"))) {
+                        local.deferSend(room,id,author,30000L);
+                        deferred=true;
+                    } else if (error.status==403 || error.status==404 || error.status==409 || error.status==422) {
+                        local.failed(room,id,author);
+                    } else throw error;
+                } catch (java.io.IOException unavailable) {
+                    if (api.online()) deferred |= !local.networkSendFailed(room,id,author);
+                    else {
+                        local.deferSend(room,id,author,30000L);
+                        deferred=true;
                     }
-                    throw new IllegalStateException("Pengiriman belum terkonfirmasi.");
                 }
-                local.sent(item.getString("room"),item.getString("id"),item.getString("author"));
-            } catch (E2eeApi.HttpFailure error) {
-                if (error.status==403 || error.status==404 || error.status==422
-                        || (error.status==409 && !error.getMessage().startsWith("Antrean penerima penuh"))) {
-                    local.failed(item.getString("room"),item.getString("id"),item.getString("author"));
-                } else throw error;
             }
         }
+        return deferred || local.hasOutgoing();
     }
 
-    static int sync(Context context) throws Exception {
+    static boolean sync(Context context) throws Exception {
         return sync(context, new E2eeApi(context));
     }
 
-    static int sync(Context context, E2eeApi api) throws Exception {
+    static boolean sync(Context context, E2eeApi api) throws Exception {
+        return sync(context,api,false);
+    }
+
+    static boolean sync(Context context, E2eeApi api, boolean urgentInbox) throws Exception {
         synchronized (SYNC_LOCK) {
             api.requireCurrent();
             try (E2eeLocalStore local=new E2eeLocalStore(context,api.uid)) {
                 // A failed outgoing message must not block independently received messages.
                 Exception sendError=null;
-                try { flush(api,local); } catch (Exception error) { sendError=error; }
-                String cursor="";
-                int waiting=0;
+                boolean notifyRetry=dispatchNotices(context,api,local);
+                boolean sendRetry=false;
+                if (!urgentInbox) {
+                    try { sendRetry=flush(api,local); } catch (Exception error) { sendError=error; }
+                }
+                String cursor=local.inboxCursor();
+                boolean resumed=!cursor.isEmpty();
                 String fingerprint=E2eeProtocol.fingerprint(local.identity);
-                for (int page=0;page<20;page++) {
+                int probeBudget=12;
+                for (int page=0;page<(urgentInbox?8:4);page++) {
                     JSONObject response=api.request(new JSONObject().put("action","pull").put("cursor",cursor));
                     JSONArray items=response.getJSONArray("items");
                     JSONArray read=new JSONArray();
@@ -62,8 +82,13 @@ final class E2eeSync {
                         if (!sender.matches("[1-9][0-9]*") || !id.matches("[a-f0-9]{32}") || room.isEmpty()
                                 || !api.uid.equals(envelope.optString("recipient")) || !fingerprint.equals(envelope.optString("recipient_fingerprint"))) continue;
                         JSONObject peer=local.pin(sender);
+                        JSONObject route=envelope.optJSONObject("route");
+                        if (peer==null && route!=null && probeBudget>0) {
+                            probeBudget--;
+                            try { peer = pinIncoming(api,local,route,sender,room,envelope.optString("sender_fingerprint")); }
+                            catch (Exception unavailable) { /* Wait for an authenticated room probe. */ }
+                        }
                         if (peer==null || !E2eeProtocol.fingerprint(peer).equals(envelope.optString("sender_fingerprint"))) {
-                            waiting++;
                             continue;
                         }
                         try {
@@ -72,24 +97,108 @@ final class E2eeSync {
                             String type=message.optString("type");
                             if (!(type.equals("text") || type.equals("image") || type.equals("voice"))) continue;
                             api.requireCurrent();
+                            if (route!=null && route.has("channel")) message.put("delivery_route",route);
                             local.save(room,id,sender,message,null);
                             read.put(sender+"-"+id);
                         } catch (Exception unreadable) {
                             // Retain the ciphertext in the mailbox until expiry; never acknowledge unverified data.
-                            waiting++;
                         }
                     }
+                    notifyRetry|=dispatchNotices(context,api,local);
                     if (read.length()!=0) api.request(new JSONObject().put("action","ack").put("items",read));
                     cursor=response.optString("next");
+                    local.inboxCursor(cursor);
                     if (cursor.isEmpty()) break;
                 }
+                flushRead(api,local);
+                if (urgentInbox) sendRetry=flush(api,local);
                 if (sendError!=null) throw sendError;
-                return waiting;
+                return notifyRetry || sendRetry || resumed || !cursor.isEmpty();
+            }
+        }
+    }
+
+    private static boolean dispatchNotices(Context context,E2eeApi api,E2eeLocalStore local) throws Exception {
+        java.util.List<JSONObject> queue;
+        try { queue=local.pendingNotices(); }
+        catch (Exception unavailable) { return true; }
+        boolean more=queue.size()>=12;
+        for (JSONObject notice:queue) {
+            String author=notice.getString("author"),id=notice.getString("id"),room=notice.getString("room");
+            JSONObject message=notice.getJSONObject("message");
+            api.requireCurrent();
+            boolean handled=local.seen(author,id);
+            if (!handled) {
+                try { handled=E2eeWorker.showMessage(context,api,message.getJSONObject("delivery_route"),room,id,message); }
+                catch (RuntimeException unavailable) { /* Keep the notification for the next worker. */ }
+            }
+            if (handled) local.finishNotice(room,id,author);
+            else more=true;
+        }
+        return more;
+    }
+
+    private static JSONObject pinIncoming(E2eeApi api,E2eeLocalStore local,JSONObject route,
+                                          String sender,String room,String fingerprint) throws Exception {
+        if (!route.has("channel")) return null;
+        JSONObject policy = api.request(new JSONObject(route.toString()).put("action","probe"));
+        JSONObject key=policy.optJSONObject("peer_key");
+        if (!policy.optBoolean("enabled") || !api.uid.equals(policy.optString("self"))
+                || !sender.equals(policy.optString("peer")) || !room.equals(policy.optString("room"))
+                || key==null || !fingerprint.equals(E2eeProtocol.fingerprint(key))) return null;
+        local.confirm(sender,key);
+        return key;
+    }
+
+    static void flushRead(E2eeApi api,E2eeLocalStore local) throws Exception {
+        JSONArray queued=local.pendingSeen();
+        if (queued.length()==0) return;
+        JSONObject result=api.request(new JSONObject().put("action","read").put("items",queued));
+        local.seenFinished(result.optJSONArray("items"),1);
+        local.seenFinished(result.optJSONArray("expired"),2);
+        local.deferSeen(result.optJSONArray("retry"));
+    }
+
+    static void statuses(E2eeApi api,E2eeLocalStore local,String peer,java.util.List<JSONObject> messages) throws Exception {
+        if (!peer.matches("[1-9][0-9]*")) return;
+        java.util.Map<String,Long> candidates=new java.util.LinkedHashMap<>();
+        for (JSONObject message:messages) {
+            if (!api.uid.equals(message.optString("author"))) continue;
+            String id=message.getString("id");
+            int state=local.receipt(peer,id);
+            message.put("receipt",state);
+            if (state<3 && !message.optBoolean("pending") && !message.optBoolean("failed")) {
+                candidates.put(id,local.receiptChecked(peer,id));
+            }
+        }
+        java.util.List<String> ids=new java.util.ArrayList<>(candidates.keySet());
+        java.util.Collections.sort(ids,(a,b)->Long.compare(candidates.get(a),candidates.get(b)));
+        JSONArray request=new JSONArray();
+        for (int i=0;i<Math.min(ids.size(),40);i++) request.put(peer+"-"+ids.get(i));
+        if (request.length()==0) return;
+        JSONObject states;
+        try {
+            states=api.request(new JSONObject().put("action","receipts").put("items",request)).optJSONObject("states");
+        } catch (Exception unavailable) { return; }
+        if (states==null) return;
+        long checked=System.currentTimeMillis();
+        for (int i=0;i<request.length();i++) local.receiptChecked(peer,ids.get(i),checked);
+        for (JSONObject message: messages) {
+            if (!api.uid.equals(message.optString("author"))) continue;
+            String id=message.getString("id");
+            int state=states.optInt(peer+"-"+id);
+            if (state==2 || state==3) {
+                local.applyReceipt(peer,id,state);
+                message.put("receipt",Math.max(state,message.optInt("receipt")));
             }
         }
     }
 
     static void queue(Context context, E2eeApi api, JSONObject route, JSONObject room, JSONObject message) throws Exception {
+        queue(context,api,route,room,message,UUID.randomUUID().toString().replace("-",""));
+    }
+
+    static void queue(Context context,E2eeApi api,JSONObject route,JSONObject room,JSONObject message,String id) throws Exception {
         api.requireCurrent();
         try (E2eeLocalStore local=new E2eeLocalStore(context,api.uid)) {
             String ownFingerprint=E2eeProtocol.fingerprint(local.identity);
@@ -104,7 +213,6 @@ final class E2eeSync {
             if (current!=null && !fingerprint.equals(E2eeProtocol.fingerprint(current))) {
                 throw new SecurityException("Kode keamanan kontak berubah. Pengiriman dihentikan.");
             }
-            String id=UUID.randomUUID().toString().replace("-","");
             String roomId=room.getString("room");
             JSONObject envelope=new JSONObject().put("sender",api.uid).put("recipient",peer).put("room",roomId)
                     .put("id",id).put("sender_fingerprint",ownFingerprint)
