@@ -27,6 +27,8 @@ final class MerchantPosPending {
         file=new AtomicFile(new File(context.getNoBackupFilesDir(),prefix+account));
     }
 
+    File path() { return file.getBaseFile(); }
+
     JSONObject read() throws IOException,JSONException {
         try {
             String value=new String(file.readFully(),StandardCharsets.UTF_8);
