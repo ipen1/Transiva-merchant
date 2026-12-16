@@ -99,6 +99,38 @@ public class E2eeChatRegressionTest {
         });
     }
 
+    @Test public void historyCursorKeepsEqualTimestampsStableAfterNewMessage() throws Exception {
+        Context app=InstrumentationRegistry.getInstrumentation().getTargetContext();
+        String uid="99"+Long.toString(java.util.concurrent.ThreadLocalRandom.current().nextLong() >>> 1);
+        java.io.File directory=new java.io.File(app.getNoBackupFilesDir(),"secure-chat-"+uid);
+        try (E2eeLocalStore store=new E2eeLocalStore(app,uid)) {
+            String room="merchant:cursor-test";
+            long time=System.currentTimeMillis()-2000;
+            for (int message=1;message<=6;message++) {
+                JSONObject content=new JSONObject().put("type","text").put("client_time",time).put("text","Pesan "+message);
+                store.save(room,Integer.toString(message),uid,content,null);
+            }
+            java.util.List<JSONObject> first=store.messages(room,3);
+            assertEquals("4",first.get(0).getString("id"));
+            JSONObject cursor=first.get(0);
+            store.save(room,"7",uid,new JSONObject().put("type","text").put("client_time",time+1),null);
+            java.util.List<JSONObject> older=store.messages(room,3,cursor.getLong("local_time"),cursor.getLong("local_row"));
+            assertEquals(3,older.size());
+            assertEquals("1",older.get(0).getString("id"));
+            assertEquals("3",older.get(2).getString("id"));
+            JSONObject oldest=older.get(0);
+            assertTrue(store.messages(room,3,oldest.getLong("local_time"),oldest.getLong("local_row")).isEmpty());
+        } finally {
+            java.security.KeyStore store=java.security.KeyStore.getInstance("AndroidKeyStore");
+            store.load(null);
+            store.deleteEntry("transiva.e2ee.sign."+uid);
+            store.deleteEntry("transiva.e2ee.local."+uid);
+            java.io.File[] files=directory.listFiles();
+            if (files!=null) for (java.io.File file:files) file.delete();
+            directory.delete();
+        }
+    }
+
     @Test public void policyLabelsIdentifyOfflinePausedAndStaffModes() throws Exception {
         assertTrue(E2eeChatControls.label(null,false,false,false,false,false).startsWith("Offline"));
         JSONObject paused=new JSONObject().put("secure_paused",true);
