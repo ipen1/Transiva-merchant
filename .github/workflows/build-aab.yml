@@ -13,6 +13,9 @@ on:
 permissions:
   contents: read
 
+env:
+  TRANSIVA_MAVEN_CENTRAL_MIRROR: "1"
+
 jobs:
   dependency_check:
     name: Verify Merchant dependencies with empty cache
@@ -31,7 +34,7 @@ jobs:
       - name: Resolve and verify Merchant AAR metadata
         env:
           GRADLE_USER_HOME: ${{ runner.temp }}/transiva-merchant-clean-gradle
-        run: gradle --no-daemon --refresh-dependencies :app:checkDebugAarMetadata :app:checkReleaseAarMetadata
+        run: gradle --no-daemon :app:checkDebugAarMetadata :app:checkReleaseAarMetadata
 
   build:
     needs: dependency_check
