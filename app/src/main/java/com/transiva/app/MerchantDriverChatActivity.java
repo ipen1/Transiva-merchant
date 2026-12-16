@@ -43,6 +43,7 @@ public class MerchantDriverChatActivity extends MerchantBaseActivity {
     private TextView status;
     private Button callDriver, quick;
     private TextView driverTitle;
+    private boolean staffChatReadOnly;
     private boolean chatOpen;
     private String orderId = "", orderDbId = "", driverName = "Driver";
     private int lastId = 0;
@@ -271,8 +272,9 @@ public class MerchantDriverChatActivity extends MerchantBaseActivity {
     private void apply(JSONObject r, boolean initial) {
         String assignedDriver = safe(r.optString("driver_name")).trim();
         chatOpen=r.optBoolean("success",false)&&!r.optBoolean("ended",false)&&!assignedDriver.isEmpty();
-        callDriver.setEnabled(chatOpen);callDriver.setAlpha(chatOpen?1f:.45f);quick.setEnabled(chatOpen);
-        input.setEnabled(chatOpen&&!r.optBoolean("staff_chat_read_only"));send.setEnabled(input.isEnabled()&&!sending);
+        callDriver.setEnabled(chatOpen);callDriver.setAlpha(chatOpen?1f:.45f);
+        staffChatReadOnly=r.optBoolean("staff_chat_read_only");
+        updateComposer();
         if(!assignedDriver.isEmpty()){driverName=assignedDriver;driverTitle.setText(driverName);}
         if (!r.optBoolean("success",false)) { status.setText(r.optString("message","Chat belum tersedia")); return; }
         status.setText(r.optBoolean("ended",false)?"Riwayat pesanan":"Pesanan #"+first(orderId,orderDbId));
@@ -334,9 +336,19 @@ public class MerchantDriverChatActivity extends MerchantBaseActivity {
         messages.addView(wrapper,lp);
     }
 
+    private boolean canCompose() {
+        return chatOpen && !staffChatReadOnly;
+    }
+
+    private void updateComposer() {
+        input.setEnabled(canCompose());
+        quick.setEnabled(canCompose());
+        send.setEnabled(canCompose() && !sending);
+    }
+
     private void sendText(String raw, boolean fromComposer) {
         String text = safe(raw).trim();
-        if (text.isEmpty() || sending || !chatOpen) return;
+        if (text.isEmpty() || sending || !canCompose()) return;
         if (text.codePointCount(0, text.length()) > 500) {
             toast("Pesan maksimal 500 karakter.");
             return;
@@ -345,7 +357,7 @@ public class MerchantDriverChatActivity extends MerchantBaseActivity {
         send.setEnabled(false);
         if (secureChat.sendText(text, () -> {
             if (fromComposer && raw.contentEquals(input.getText())) input.setText("");
-        }, () -> { sending = false; send.setEnabled(chatOpen); })) return;
+        }, () -> { sending = false; updateComposer(); })) return;
         boolean queued = MerchantNetworkExecutor.executeWrite("chat-send:" + orderDbId + ":" + Integer.toHexString(text.hashCode()), () -> {
             try {
                 JSONObject p=new JSONObject();p.put("order_id",orderId);p.put("order_db_id",orderDbId);p.put("message",text);
@@ -360,11 +372,11 @@ public class MerchantDriverChatActivity extends MerchantBaseActivity {
                     else load(false);
                 });
             }catch(Exception e){runOnUiThread(()->toast("Koneksi gagal. Pesan belum dikirim."));}
-            finally{runOnUiThread(()->{sending=false;send.setEnabled(chatOpen);});}
+            finally{runOnUiThread(()->{sending=false;updateComposer();});}
         });
         if (!queued) {
             sending = false;
-            send.setEnabled(chatOpen);
+            updateComposer();
             toast("Koneksi sibuk. Coba kirim lagi.");
         }
     }

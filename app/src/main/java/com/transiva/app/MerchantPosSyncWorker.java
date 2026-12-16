@@ -49,7 +49,10 @@ public final class MerchantPosSyncWorker extends Worker {
                 JSONObject reply = post(context, token, outlet, job);
                 if (isStopped() || !token.equals(session.getToken())) return Result.success();
                 if (journal.applyReply(job,reply,journal.state().optInt("revision")).isEmpty()) {
-                    return "POS_TEMPORARY".equals(reply.optString("code")) ? Result.retry() : Result.success();
+                    String code=reply.optString("code");
+                    if ("POS_TEMPORARY".equals(code)) return Result.retry();
+                    // Keep the sale in the journal and expose the reason on that receipt.
+                    return Result.failure(new Data.Builder().putString("code",code).build());
                 }
             }
             return journal.queue().length() == 0 ? Result.success() : Result.retry();

@@ -83,7 +83,6 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
     private MerchantPosLease offlineLease;
     private String issuedOfflineLease="";
     private String offlineIssue="";
-    private boolean offlineConflict;
     private final Runnable resumeOfflineSync=this::syncOffline;
     private final Runnable checkOfflineAccess=this::checkOfflineAccessNow;
     private void checkOfflineAccessNow(){
@@ -1313,34 +1312,12 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
     private void checkout() {
         if (cart.isEmpty()||busy||pending!=null||offlineSyncing||!writable) return;
         try {
-            JSONArray lines=new JSONArray();
-            int photoBudget=96000;
-            for (Map.Entry<String,Integer> entry:cart.items().entrySet()) {
-                JSONObject product=product(book,entry.getKey());
-                if (!canSell(product,entry.getValue())) throw new IllegalArgumentException("Ketersediaan produk berubah.");
-                JSONObject line=record(MerchantPosUnits.base(entry.getKey()),label(product,"Produk")).put("qty",entry.getValue())
-                        .put("unit",MerchantPosUnits.unit(entry.getKey())).put("stockQty",entry.getValue()*(long)product.optInt("factor",1))
-                        .put("price",product.optLong("price"))
-                        .put("gross",MerchantPosUnits.retailGross(entry.getValue(),product.optLong("price"),MerchantPosUnits.unit(entry.getKey()),product))
-                        .put("tax",product.optDouble("tax",0))
-                        .put("productPercent",product.optDouble("posDiscount",0)).put("image",product.optString("image"));
-                String photo=product.optString("photo");
-                if(photo.length()<=photoBudget){line.put("photo",photo);photoBudget-=photo.length();}
-                lines.put(line);
-            }
             boolean offline=offlineCheckout();
-            if(offline && !offlineReady())throw new IllegalArgumentException("Sambungkan internet dan aktifkan mode offline terlebih dahulu.");
-            JSONObject data=new JSONObject().put("items",lines).put("outlet",outlet).put("revision",revision).put("offline",offline)
-                    .put("outlet_name",outletName()).put("qr",book.optString("qrImage"));
-            for (String key:new String[]{"types","people","discounts","staff"}) {
-                JSONArray options=new JSONArray();
-                for(JSONObject choice:rows(array(book,key))) if(!offline||"types".equals(key)) options.put(record(choice.optString("id"),label(choice,""))
-                        .put("points",choice.optLong("points")).put("member",choice.optDouble("member",0)).put("percent",choice.optDouble("percent",0)));
-                data.put(key,options);
+            if (offline && !offlineReady()) {
+                throw new IllegalArgumentException("Sambungkan internet dan aktifkan mode offline terlebih dahulu.");
             }
-            String payload=data.toString();
-            if(payload.getBytes(StandardCharsets.UTF_8).length>550000)
-                throw new IllegalArgumentException("Data checkout terlalu besar untuk dibuka. Kurangi jumlah produk pada keranjang.");
+            String payload=MerchantPosCheckoutContent.build(cart.items(),book,outlet,outletName(),revision,offline,
+                    key -> product(book,key),this::canSell);
             startActivityForResult(new Intent(this,MerchantPosCheckoutActivity.class)
                     .putExtra(MerchantPosCheckoutActivity.DATA,payload),CHECKOUT);
         } catch(Exception failure){toast(message(failure,"Checkout belum dapat dibuka."));}
@@ -1523,7 +1500,7 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
             return;
         }
         if (!savedId.isEmpty()) {
-            offlineIssue="";offlineConflict=false;
+            offlineIssue="";
             JSONObject confirmed=reply.optJSONObject("receipt");
             if (confirmed!=null&&savedId.equals(receipt))recentReceipt=confirmed;
             if(!hasOfflineQueue()) load(true);
@@ -1537,7 +1514,6 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         }
         String code=reply==null?"POS_TEMPORARY":reply.optString("code");
         offlineIssue=reply==null?"Menunggu koneksi ke server.":reply.optString("message","Transaksi perlu diperiksa.");
-        offlineConflict="POS_INVALID_SALE".equals(code)||"POS_CATALOG_CHANGED".equals(code);
         if ("POS_TEMPORARY".equals(code) && foreground) {
             recoveryTimer.removeCallbacks(resumeOfflineSync);
             recoveryTimer.postDelayed(resumeOfflineSync,15000);
@@ -1552,9 +1528,11 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         if(!retailAvailable&&!offlineReadyCache&&!hasOfflineQueue())return;
         if(hasOfflineQueue()){
             place(content,action("Sinkronkan "+offlineQueue().length()+" transaksi tunai",0,this::syncOffline,true),6);
-            if(!offlineIssue.isEmpty())place(content,text(offlineIssue,13,0xff992f19,true),5);
+            JSONObject held=offlineJournal.currentIssue();
+            String reason=held==null?offlineIssue:held.optString("message");
+            if(!reason.isEmpty())place(content,text(reason,13,0xff992f19,true),5);
             place(content,action("Lihat antrean offline",0,this::showOfflineQueue,false),6);
-            if(offlineConflict&&!offlineSyncing)
+            if(held!=null && MerchantPosOfflineJournal.canResolve(held.optString("code")) && !offlineSyncing)
                 place(content,action("Catat penyelesaian transaksi gagal",0,this::reconcileOffline,false),6);
         }else if(writable&&MerchantConnectivity.isOnline(this)){
             place(content,action(offlineReady()?"Perpanjang izin tunai offline":"Aktifkan tunai offline",0,()->
@@ -1571,7 +1549,7 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
     }
 
     private void reconcileOffline(){
-        if(!offlineConflict||offlineSyncing||!hasOfflineQueue())return;
+        if(offlineJournal.currentIssue()==null||!MerchantPosOfflineJournal.canResolve(offlineJournal.currentIssue().optString("code"))||offlineSyncing||!hasOfflineQueue())return;
         JSONObject job=offlineQueue().optJSONObject(0);
         JSONObject sale=job.optJSONObject("sale");
         if (sale == null) return;
@@ -1602,7 +1580,7 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
                     offlineSyncing=false;
                     if(!alive())return;
                     if(!message.isEmpty()) { toast(message);return; }
-                    offlineIssue="";offlineConflict=false;
+                    offlineIssue="";
                     render();
                     syncOffline();
                 });
@@ -1615,7 +1593,9 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         String[] labels=new String[jobs.size()];
         for(int i=0;i<jobs.size();i++){
             JSONObject sale=jobs.get(i).optJSONObject("sale");
-            labels[i]=format("dd MMM HH:mm",sale.optLong("at"))+" · "+rup(sale.optLong("total"));
+            JSONObject held=offlineJournal.issueFor(sale.optString("id"));
+            labels[i]=format("dd MMM HH:mm",sale.optLong("at"))+" · "+rup(sale.optLong("total"))
+                    +(held==null?"":" · Perlu diperiksa");
         }
         new AlertDialog.Builder(this).setTitle("Menunggu sinkronisasi")
                 .setItems(labels,(dialog,index)->{
@@ -1638,27 +1618,14 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
         if (list.size()>historyLimit) place(content,action("Lihat transaksi sebelumnya",0,()->{historyLimit+=50;render();},false),8);
     }
     private List<String> receiptLines(JSONObject sale) {
-        List<String> lines=new ArrayList<>();
-        if(sale.optLong("voidAt")>0) lines.add("TRANSAKSI DIBATALKAN");
-        if(sale.optBoolean("offline")) lines.add("MENUNGGU SINKRONISASI");
-        lines.add("TRANSIVA · "+sale.optString("outlet"));lines.add("No. "+sale.optString("id"));
-        lines.add(format("dd MMM yyyy HH:mm",sale.optLong("at")));lines.add(sale.optString("customerName")+" · "+sale.optString("type"));
-        lines.add("Petugas "+sale.optString("staff"));lines.add(" ");
-        for (JSONObject line:rows(array(sale,"items"))) {
-            lines.add(MerchantPosUnits.quantity(line)+" × "+label(line,"Produk")+"   "+rup(MerchantPosUnits.gross(line)));
-            if (line.optLong("productDiscount")>0) lines.add("  Diskon produk -"+rup(line.optLong("productDiscount")));
-        }
-        lines.add("Subtotal "+rup(sale.optLong("subtotal")));lines.add("Diskon "+rup(sale.optLong("discount")));
-        lines.add("Pajak "+rup(sale.optLong("tax")));lines.add("Tukar poin "+rup(sale.optLong("redeem")));lines.add("Total "+rup(sale.optLong("total")));
-        lines.add("Metode "+sale.optString("method").toUpperCase(Locale.ROOT));
-        if ("cash".equals(sale.optString("method"))) {
-            lines.add("Uang diterima "+rup(sale.optLong("cash")));lines.add("Kembalian "+rup(sale.optLong("cash")-sale.optLong("total")));
-        }
-        if ("debt".equals(sale.optString("method")) && !staffRole(MerchantAccounts.CASHIER))
-            lines.add("Sisa kasbon "+rup(due(sale,book)));
-        if (!sale.optString("reference").isEmpty()) lines.add("Ref. QRIS "+sale.optString("reference"));
-        return lines;
+        Long outstanding=staffRole(MerchantAccounts.CASHIER)?null:due(sale,book);
+        return MerchantPosReceipt.lines(sale,new MerchantPosReceipt.Formatting() {
+            @Override public String rupiah(long amount) { return rup(amount); }
+            @Override public String date(long timestamp) { return format("dd MMM yyyy HH:mm",timestamp); }
+            @Override public String product(JSONObject item) { return label(item,"Produk"); }
+        },outstanding,offlineJournal.containsSale(sale.optString("id")));
     }
+
     private void receipt() {
         boolean cashier=staffRole(MerchantAccounts.CASHIER);
         JSONObject saved=cashier
@@ -1730,7 +1697,17 @@ public final class MerchantPosActivity extends MerchantBaseActivity implements M
             if(sale.optLong("voidRefund")>0)
                 receiptRow(paper,"Dana dikembalikan",rup(sale.optLong("voidRefund")),true);
         }
-        if(sale.optBoolean("offline"))place(paper,text("Menunggu sinkronisasi",14,0xff992f19,true),7);
+        if (offlineJournal.containsSale(id)) {
+            JSONObject held=offlineJournal.issueFor(id);
+            String detail=held==null?"Menunggu sinkronisasi":held.optString("message");
+            place(paper,text(detail,13,0xff992f19,true),7);
+            if (held!=null && MerchantPosOfflineJournal.canResolve(held.optString("code"))) {
+                place(paper,action("Catat penyelesaian",0,this::reconcileOffline,false),4);
+            } else if (held!=null && "POS_PIN_REQUIRED".equals(held.optString("code"))) {
+                place(paper,text("Minta pemilik memeriksa izin kasir, lalu sinkronkan kembali.",12,INK,false),4);
+                place(paper,action("Sinkronkan lagi",0,this::syncOffline,false),4);
+            }
+        }
         place(content,paper,8);
         place(content,action("Cetak struk",glyph("sale"),()->printers.choose(receiptLines(sale)),true),8);
         if(cashier) place(content,action("Kembali ke Ringkasan",glyph("home"),()->go("home"),false),8);

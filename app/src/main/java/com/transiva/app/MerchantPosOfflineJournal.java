@@ -81,13 +81,49 @@ final class MerchantPosOfflineJournal {
                 .put("replacement_ref",replacement.isEmpty()?JSONObject.NULL:replacement);
     }
 
+    synchronized boolean containsSale(String saleId) {
+        JSONArray entries=queue();
+        for (int index=0;index<entries.length();index++) {
+            JSONObject item=entries.optJSONObject(index);
+            JSONObject sale=item==null?null:item.optJSONObject("sale");
+            if (sale!=null && saleId.equals(sale.optString("id"))) return true;
+        }
+        return false;
+    }
+
+    synchronized JSONObject issueFor(String saleId) {
+        JSONObject issue=state.optJSONObject("syncIssue");
+        return issue!=null && saleId.equals(issue.optString("sale_id")) ? issue : null;
+    }
+
+    synchronized JSONObject currentIssue() {
+        JSONObject job=queue().optJSONObject(0);
+        JSONObject sale=job==null?null:job.optJSONObject("sale");
+        return sale==null?null:issueFor(sale.optString("id"));
+    }
+
+    static boolean canResolve(String code) {
+        return "POS_INVALID_SALE".equals(code) || "POS_CATALOG_CHANGED".equals(code);
+    }
+
+    synchronized void recordIssue(JSONObject job,JSONObject reply) throws Exception {
+        JSONObject head=queue().optJSONObject(0);
+        if (head==null || !head.optString("request").equals(job.getString("request"))) return;
+        JSONObject sale=head.getJSONObject("sale");
+        String code=reply.optString("code","POS_TEMPORARY");
+        String message=reply.optString("message","Transaksi perlu diperiksa.");
+        JSONObject issue=new JSONObject().put("sale_id",sale.getString("id")).put("code",code)
+                .put("message",message.substring(0,Math.min(240,message.length())));
+        save(new JSONObject(state.toString()).put("syncIssue",issue));
+    }
+
     synchronized String applyReply(JSONObject job,JSONObject reply,int revision) throws Exception {
         if ("POS_OFFLINE_RESOLVED".equals(reply.optString("code"))
                 && job.getString("request").equals(reply.optString("resolved_request"))) {
             discardResolved(job,reply.optString("resolution_id"),"Penyelesaian sudah tercatat di server.");
             return job.getJSONObject("sale").getString("id");
         }
-        if (!reply.optBoolean("success")) return "";
+        if (!reply.optBoolean("success")) { recordIssue(job,reply); return ""; }
         return acknowledge(job,reply.optInt("revision",revision),offlineProducts(reply.optJSONObject("book")));
     }
 
@@ -120,6 +156,7 @@ final class MerchantPosOfflineJournal {
             throw new IllegalStateException("Transaksi pertama pada antrean telah berubah.");
         }
         pending.remove(0);
+        latest.remove("syncIssue");
         if (serverProducts != null) latest.getJSONObject("book").put("products",serverProducts);
         JSONArray catalog=latest.optJSONArray("catalog");
         JSONArray items=confirmed.getJSONArray("items");
@@ -147,6 +184,7 @@ final class MerchantPosOfflineJournal {
         JSONObject head = entries.optJSONObject(0);
         if (head == null || !request.getString("request").equals(head.optString("request"))) return;
         entries.remove(0);
+        next.remove("syncIssue");
         JSONArray audit = next.optJSONArray("reconciled");
         if (audit == null) audit = new JSONArray();
         audit.put(new JSONObject().put("job",request).put("resolution_id",resolutionId)
