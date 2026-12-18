@@ -119,6 +119,11 @@ public final class MerchantBarberActivity extends MerchantBaseActivity {
             String mode="home".equals(order.optString("mode"))?"Panggilan · "+order.optString("address"):"Datang ke Barbershop";
             card.addView(tv("#"+order.optLong("id")+" · "+order.optString("package_name"),15,NAVY,true));
             card.addView(sub(order.optString("username")+" · "+mode+"\nTotal Rp"+(order.optInt("base_price")+order.optInt("fee"))+" · "+status(status)));
+            long scheduled=order.optLong("scheduled_epoch");
+            long deadline=order.optLong("reply_deadline_epoch");
+            if (scheduled>0) card.addView(sub("Jadwal · "+appointmentTime(scheduled)));
+            if ("pending".equals(status) && deadline>0)
+                card.addView(sub("Konfirmasi hingga "+appointmentTime(deadline)));
             action(card,"Chat pelanggan",()->openChat(order));
             if (Long.toString(order.optLong("id")).equals(requested)) {
                 focus = card;
@@ -269,7 +274,13 @@ public final class MerchantBarberActivity extends MerchantBaseActivity {
         Button button=outlineBtn(text);button.setOnClickListener(v->action.run());host.addView(button);
     }
     private boolean active(){return !isFinishing()&&!isDestroyed()&&screenToken().equals(sessionManager.getToken());}
+    private String appointmentTime(long epoch) {
+        return new java.text.SimpleDateFormat("EEE, d MMM · HH:mm",new java.util.Locale("id","ID"))
+                .format(new java.util.Date(epoch*1000));
+    }
+
     private String status(String value){
+        if ("expired".equals(value)) return "Konfirmasi kedaluwarsa";
         switch(value){case "accepted":return "Diterima";case "declined":return "Ditolak";case "finished":return "Selesai";case "cancelled":return "Dibatalkan";default:return "Menunggu konfirmasi";}
     }
     @Override protected void onSaveInstanceState(Bundle state){
