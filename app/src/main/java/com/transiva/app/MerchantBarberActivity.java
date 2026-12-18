@@ -18,7 +18,7 @@ public final class MerchantBarberActivity extends MerchantBaseActivity {
     private LinearLayout root;
     private boolean busy;
     private int slot;
-    private String draftName="",draftPrice="";
+    private String draftName="",draftPrice="",draftDuration="30";
     private Uri photo;
     private BarberOrderChat chat;
     private boolean editing;
@@ -38,6 +38,7 @@ public final class MerchantBarberActivity extends MerchantBaseActivity {
             slot=state.getInt("slot");
             draftName=state.getString("name","");
             draftPrice=state.getString("price","");
+            draftDuration=state.getString("duration","30");
             String selected=state.getString("photo","");
             if(!selected.isEmpty())photo=Uri.parse(selected);
         }
@@ -90,6 +91,7 @@ public final class MerchantBarberActivity extends MerchantBaseActivity {
         if(!data.optBoolean("success")){
             root.addView(sub(data.optString("message","Paket dan pesanan belum dapat dimuat.")));return;
         }
+        action(root,"Atur jam, zona waktu, dan kapasitas",()->editHours(data.optJSONObject("hours")));
         root.addView(sub("Paket · Pelanggan membayar tambahan Rp2.000 per pesanan"));
         JSONArray packages=data.optJSONArray("packages");
         for(int i=1;i<=2;i++){
@@ -103,7 +105,9 @@ public final class MerchantBarberActivity extends MerchantBaseActivity {
             if (item != null) packagePhoto(root, item.optString("image_url"), null);
             action(root,item==null?"Atur paket "+i:item.optString("name")+" · Rp"+item.optInt("price"),()->{
                 slot=index;draftName=item==null?"":item.optString("name");
-                draftPrice=item==null?"":String.valueOf(item.optInt("price"));photo=null;edit();
+                                draftPrice=item==null?"":String.valueOf(item.optInt("price"));
+                draftDuration=String.valueOf(item==null?30:item.optInt("duration_minutes",30));
+                photo=null;edit();
             });
         }
         root.addView(title("Permintaan pelanggan"));
@@ -184,6 +188,62 @@ public final class MerchantBarberActivity extends MerchantBaseActivity {
                 .into(image);
     }
 
+    private void editHours(JSONObject hours) {
+        LinearLayout fields = new LinearLayout(this);
+        fields.setOrientation(LinearLayout.VERTICAL);
+        fields.setPadding(dp(16), 0, dp(16), 0);
+        EditText opens = input("Jam buka (HH:mm)", InputType.TYPE_CLASS_DATETIME | InputType.TYPE_DATETIME_VARIATION_TIME);
+        EditText closes = input("Jam tutup (HH:mm)", InputType.TYPE_CLASS_DATETIME | InputType.TYPE_DATETIME_VARIATION_TIME);
+        opens.setText(hourLabel(hours == null ? 540 : hours.optInt("opens_minute")));
+        closes.setText(hourLabel(hours == null ? 1140 : hours.optInt("closes_minute")));
+        fields.addView(opens);
+        fields.addView(closes);
+        EditText capacity = input("Jumlah barber yang melayani bersamaan", InputType.TYPE_CLASS_NUMBER);
+        capacity.setText(String.valueOf(hours == null ? 1 : hours.optInt("capacity", 1)));
+        fields.addView(capacity);
+        String[] zones = {"Asia/Jakarta", "Asia/Makassar", "Asia/Jayapura"};
+        android.widget.Spinner timeZone = new android.widget.Spinner(this);
+        android.widget.ArrayAdapter<String> adapter = new android.widget.ArrayAdapter<>(this,
+                android.R.layout.simple_spinner_dropdown_item, new String[]{"WIB", "WITA", "WIT"});
+        timeZone.setAdapter(adapter);
+        int previous = hours == null ? 1 : java.util.Arrays.asList(zones).indexOf(hours.optString("timezone_name"));
+        timeZone.setSelection(Math.max(0, previous));
+        fields.addView(timeZone);
+        AlertDialog dialog = PremiumDialogs.builder(this).setTitle("Jam layanan setiap hari").setView(fields)
+                .setNegativeButton("Kembali", null).setPositiveButton("Simpan", null).create();
+        dialog.setOnShowListener(window -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            int opening = parseHour(opens.getText().toString());
+            int closing = parseHour(closes.getText().toString());
+            if (opening < 0 || closing - opening < 15) {
+                toast("Isi jam buka dan jam tutup yang valid.");
+                return;
+            }
+            String count = capacity.getText().toString().trim();
+            if (!count.matches("[1-8]")) {
+                toast("Isi kapasitas 1 hingga 8 barber.");
+                return;
+            }
+            int simultaneous = Integer.parseInt(count);
+            String timezone = zones[timeZone.getSelectedItemPosition()];
+            request(() -> new JSONObject(postJson(URL, new JSONObject().put("action", "hours")
+                    .put("opens_minute", opening).put("closes_minute", closing).put("timezone_name", timezone)
+                    .put("capacity", simultaneous))), dialog::dismiss);
+        }));
+        dialog.show();
+    }
+
+    private static String hourLabel(int minutes) {
+        return String.format(java.util.Locale.US, "%02d:%02d", minutes / 60, minutes % 60);
+    }
+
+    private static int parseHour(String input) {
+        String value = input.trim();
+        if ("24:00".equals(value)) return 1440;
+        if (!value.matches("(?:[01]?[0-9]|2[0-3]):[0-5][0-9]")) return -1;
+        String[] parts = value.split(":");
+        return Integer.parseInt(parts[0]) * 60 + Integer.parseInt(parts[1]);
+    }
+
     private void edit(){
         editing=true;
         LinearLayout fields=new LinearLayout(this);fields.setOrientation(LinearLayout.VERTICAL);
@@ -191,6 +251,8 @@ public final class MerchantBarberActivity extends MerchantBaseActivity {
         EditText name=input("Nama paket",InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
         name.setFilters(new InputFilter[]{new InputFilter.LengthFilter(100)});name.setText(draftName);fields.addView(name);
         EditText price=input("Harga dasar (Rp)",InputType.TYPE_CLASS_NUMBER);price.setText(draftPrice);fields.addView(price);
+        EditText duration=input("Durasi (kelipatan 15 menit)",InputType.TYPE_CLASS_NUMBER);
+        duration.setText(draftDuration);fields.addView(duration);
         AlertDialog dialog=PremiumDialogs.builder(this).setTitle("Paket "+slot).setView(fields)
                 .setNegativeButton("Batal",(d,w)->slot=0)
                 .setPositiveButton("Simpan",null).create();
@@ -201,21 +263,26 @@ public final class MerchantBarberActivity extends MerchantBaseActivity {
         });
         if (photo != null) packagePhoto(fields, "", photo);
         action(fields,photo==null?"Pilih foto paket":"Ganti foto terpilih",()->{
-            remember(name,price);dialog.dismiss();
+            remember(name,price,duration);dialog.dismiss();
             startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
                     .setType("image/*"),SELECT_PHOTO);
         });
         dialog.setOnShowListener(d->dialog.getButton(AlertDialog.BUTTON_POSITIVE)
                 .setOnClickListener(v->{
-                    remember(name,price);
+                    remember(name,price,duration);
                     if(draftName.isEmpty()||!draftPrice.matches("[0-9]{1,8}")){
                         toast("Isi nama dan harga dasar.");return;
+                    }
+                    int minutes = draftDuration.matches("[0-9]{1,3}") ? Integer.parseInt(draftDuration) : 0;
+                    if (minutes < 15 || minutes > 120 || minutes % 15 != 0) {
+                        toast("Isi durasi 15–120 menit, kelipatan 15.");
+                        return;
                     }
                     final int index=slot;final Uri selected=photo;
                     final String label=draftName,amount=draftPrice;
                     request(()->{
                         JSONObject fieldsPayload=new JSONObject().put("action","package").put("slot",index)
-                                .put("name",label).put("price",amount);
+                                .put("name",label).put("price",amount).put("duration_minutes",minutes);
                         java.util.Map<String,PreparedImage> files=new java.util.LinkedHashMap<>();
                         PreparedImage resized = null;
                         try {
@@ -236,7 +303,8 @@ public final class MerchantBarberActivity extends MerchantBaseActivity {
         dialog.show();
     }
 
-    private void remember(EditText name,EditText price){
+    private void remember(EditText name,EditText price,EditText duration){
+        draftDuration=duration.getText().toString().trim();
         draftName=name.getText().toString().trim();draftPrice=price.getText().toString().trim();
     }
     @Override protected void onActivityResult(int request,int result,Intent data){
@@ -284,7 +352,7 @@ public final class MerchantBarberActivity extends MerchantBaseActivity {
         switch(value){case "accepted":return "Diterima";case "declined":return "Ditolak";case "finished":return "Selesai";case "cancelled":return "Dibatalkan";default:return "Menunggu konfirmasi";}
     }
     @Override protected void onSaveInstanceState(Bundle state){
-        super.onSaveInstanceState(state);state.putInt("slot",slot);state.putString("name",draftName);state.putString("price",draftPrice);
+        super.onSaveInstanceState(state);state.putInt("slot",slot);state.putString("name",draftName);state.putString("price",draftPrice);state.putString("duration",draftDuration);
         if(photo!=null)state.putString("photo",photo.toString());
     }
 }
